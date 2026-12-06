@@ -10,9 +10,10 @@ from pathlib import Path
 RISK_RANK = {"Low": 0, "Medium": 1, "High": 2}
 
 
-def _snapshot(issues: list[dict], project_summary: dict) -> dict:
+def _snapshot(issues: list[dict], project_summary: dict, repository: str | None = None) -> dict:
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "repository": repository,
         "project": {
             "posture": project_summary["posture"],
             "risk_count": project_summary["risk_count"],
@@ -31,7 +32,18 @@ def _snapshot(issues: list[dict], project_summary: dict) -> dict:
     }
 
 
-def load_latest_history(path: str | Path) -> dict | None:
+def load_latest_history(
+    path: str | Path, repository: str | None = None
+) -> dict | None:
+    """Return the latest snapshot, optionally filtered by repository identity.
+
+    When ``repository`` is provided, only snapshots created for that repository
+    are considered. Snapshots from other repositories, and legacy snapshots
+    without repository identity, are never matched: the caller receives ``None``
+    and starts a first-analysis trajectory instead of comparing across
+    repositories. When ``repository`` is omitted, the latest snapshot overall is
+    returned for backward compatibility.
+    """
     history_path = Path(path)
     if not history_path.exists():
         return None
@@ -40,6 +52,8 @@ def load_latest_history(path: str | Path) -> dict | None:
     except (OSError, json.JSONDecodeError):
         return None
     snapshots = data.get("snapshots", [])
+    if repository is not None:
+        snapshots = [s for s in snapshots if s.get("repository") == repository]
     return snapshots[-1] if snapshots else None
 
 
@@ -99,14 +113,27 @@ def compare_history(previous: dict | None, issues: list[dict], project_summary: 
     }
 
 
-def save_snapshot(path: str | Path, snapshot: dict, max_snapshots: int = 30) -> None:
-    """Append a successful snapshot and retain a bounded local history."""
+def save_snapshot(
+    path: str | Path,
+    snapshot: dict,
+    max_snapshots: int = 30,
+    *,
+    repository: str | None = None,
+) -> None:
+    """Append a successful snapshot and retain a bounded local history.
+
+    When ``repository`` is provided, it is stamped onto the snapshot so that
+    later calls to :func:`load_latest_history` can filter history per
+    repository and never compare snapshots from different repositories.
+    """
     history_path = Path(path)
     try:
         history_path.parent.mkdir(parents=True, exist_ok=True)
         data = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else {}
     except (OSError, json.JSONDecodeError):
         data = {}
+    if repository is not None:
+        snapshot["repository"] = repository
     snapshots = data.get("snapshots", [])
     snapshots.append(snapshot)
     data["snapshots"] = snapshots[-max_snapshots:]
