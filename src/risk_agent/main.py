@@ -7,6 +7,7 @@ Two ways to run this:
                                             so the model adds the executive reasoning pass.
 """
 import os
+import re
 import sys
 import argparse
 from dotenv import load_dotenv
@@ -34,6 +35,47 @@ def _get_github_token() -> str:
     return github_token
 
 
+_REPO_OWNER_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$")
+_REPO_NAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$")
+
+
+def _validate_repo_format(value: str) -> str:
+    """Validate and normalize a GitHub owner/repository identifier.
+
+    Strips surrounding whitespace and enforces the owner/repository format.
+    Raises ValueError for empty, malformed, or URL-based inputs.
+    """
+    if not isinstance(value, str):
+        raise ValueError("Repository must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Repository cannot be empty or whitespace-only.")
+    if cleaned.count("/") != 1:
+        raise ValueError(
+            f"Invalid repository format: '{value}'. Expected 'owner/repository'."
+        )
+    owner, repo_name = cleaned.split("/")
+    if not _REPO_OWNER_RE.match(owner):
+        raise ValueError(
+            f"Invalid repository owner: '{owner}'. "
+            "Use alphanumeric characters and hyphens only."
+        )
+    if "--" in owner:
+        raise ValueError(
+            f"Invalid repository owner: '{owner}'. Consecutive hyphens are not allowed."
+        )
+    if not _REPO_NAME_RE.match(repo_name):
+        raise ValueError(
+            f"Invalid repository name: '{repo_name}'. "
+            "Use alphanumeric characters, hyphens, underscores, and periods only."
+        )
+    if ".." in repo_name:
+        raise ValueError(
+            f"Invalid repository name: '{repo_name}'. Consecutive periods are not allowed."
+        )
+    return cleaned
+
+
 def _get_runtime_config(repo: str | None = None) -> tuple[str, str]:
     """Read the repository settings at runtime with configurable precedence.
 
@@ -47,6 +89,7 @@ def _get_runtime_config(repo: str | None = None) -> tuple[str, str]:
         raise RuntimeError(
             "Set GITHUB_REPO to an owner/repository value, or provide --repo argument."
         )
+    github_repo = _validate_repo_format(github_repo)
     return _get_github_token(), github_repo
 
 
@@ -62,13 +105,13 @@ def run_pipeline(repo: str | None = None) -> str:
     project_summary = summarize_project_risk(issues)
     issues = enrich_decision_support(issues, project_summary)
     history_path = os.getenv("RISK_HISTORY_FILE", ".risk_history.json")
-    previous = load_latest_history(history_path)
+    previous = load_latest_history(history_path, repository=github_repo)
     trajectory = compare_history(previous, issues, project_summary)
     report_md = generate_report(issues, github_repo, trajectory)
     s3_uri = persist_report_to_s3(report_md, github_repo)
     if s3_uri:
         log_event(20, "report_persisted", "Risk report persisted to S3", repository=github_repo, s3_uri=s3_uri)
-    save_snapshot(history_path, trajectory["current_snapshot"])
+    save_snapshot(history_path, trajectory["current_snapshot"], repository=github_repo)
     log_event(20, "analysis_completed", "Project risk analysis completed", repository=github_repo, outcome=project_summary["posture"])
     return report_md
 
@@ -132,7 +175,7 @@ def run_with_agent(repo: str | None = None):
 
     model = GeminiModel(
         client_args={"api_key": gemini_api_key},
-        model_id="gemini-1.5-flash",
+        model_id=os.getenv("GEMINI_MODEL_ID", "gemini-3.6-flash"),
         params={"temperature": 0.7, "max_output_tokens": 4096},
     )
 
@@ -156,7 +199,11 @@ if __name__ == "__main__":
     parser.add_argument("--local", action="store_true", help="Run without the Strands agent")
     parser.add_argument("--webhook", action="store_true", help="Start the GitHub webhook listener")
     parser.add_argument("--portfolio", action="store_true", help="Analyze repositories listed in PROJECT_REPOS")
-    parser.add_argument("--repo", help="Analyze this GitHub repository (owner/repository)")
+    parser.add_argument(
+        "--repo",
+        type=_validate_repo_format,
+        help="Analyze this GitHub repository (owner/repository)",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Webhook bind host")
     parser.add_argument("--port", type=int, default=8080, help="Webhook bind port")
     args = parser.parse_args()

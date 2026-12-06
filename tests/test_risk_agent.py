@@ -579,10 +579,10 @@ def test_env_repo_works_when_no_explicit(monkeypatch):
     # Mock _get_github_token to return a token
     monkeypatch.setattr("src.risk_agent.main._get_github_token", lambda: "ghp_token")
     # Set GITHUB_REPO env var
-    monkeypatch.setenv("GITHUB_REPO", "env_owner/repo")
+    monkeypatch.setenv("GITHUB_REPO", "env-owner/repo")
     from src.risk_agent.main import _get_runtime_config
     token, repo = _get_runtime_config()
-    assert repo == "env_owner/repo"
+    assert repo == "env-owner/repo"
     assert token == "ghp_token"
 
 
@@ -591,11 +591,11 @@ def test_explicit_overrides_env(monkeypatch):
     # Mock _get_github_token to return a token
     monkeypatch.setattr("src.risk_agent.main._get_github_token", lambda: "ghp_token")
     # Set GITHUB_REPO env var
-    monkeypatch.setenv("GITHUB_REPO", "env_owner/repo")
+    monkeypatch.setenv("GITHUB_REPO", "env-owner/repo")
     from src.risk_agent.main import _get_runtime_config
     # Pass explicit repo which should override env
-    token, repo = _get_runtime_config(repo="explicit_owner/repo")
-    assert repo == "explicit_owner/repo"
+    token, repo = _get_runtime_config(repo="explicit-owner/repo")
+    assert repo == "explicit-owner/repo"
     assert token == "ghp_token"
 
 
