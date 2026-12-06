@@ -634,3 +634,132 @@ class TestS3Observability:
         finally:
             root.removeHandler(capture)
         assert '"s3_uri":"s3://bucket/key"' in output
+
+
+class TestHistoryPersistence:
+    """Regression tests for save_snapshot / load_latest_history backward compatibility.
+
+    Uses isolated temporary files under tmp_path; never touches .risk_history.json.
+    """
+
+    def _make_snapshot(self, number=1, repository=None):
+        snapshot = {
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "project": {
+                "posture": "Watch",
+                "risk_count": 0,
+                "affected_issue_count": 0,
+                "bottleneck_issue": None,
+            },
+            "issues": {str(number): {"title": f"Issue {number}", "risk_level": "Low"}},
+        }
+        if repository is not None:
+            snapshot["repository"] = repository
+        return snapshot
+
+    def test_positional_third_arg_is_max_snapshots(self, tmp_path):
+        """save_snapshot(path, snapshot, 10) still means max_snapshots=10."""
+        import json
+
+        from src.risk_agent.history import save_snapshot
+
+        history_file = tmp_path / "history.json"
+        for i in range(15):
+            save_snapshot(history_file, self._make_snapshot(number=i), 10)
+
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        assert len(data["snapshots"]) == 10
+        retained = [int(list(s["issues"].keys())[0]) for s in data["snapshots"]]
+        assert retained == list(range(5, 15))
+
+    def test_keyword_max_snapshots(self, tmp_path):
+        """save_snapshot(path, snapshot, max_snapshots=3) retains only 3."""
+        import json
+
+        from src.risk_agent.history import save_snapshot
+
+        history_file = tmp_path / "history.json"
+        for i in range(5):
+            save_snapshot(history_file, self._make_snapshot(number=i), max_snapshots=3)
+
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        retained = [int(list(s["issues"].keys())[0]) for s in data["snapshots"]]
+        assert retained == [2, 3, 4]
+
+    def test_default_retention_is_30(self, tmp_path):
+        """save_snapshot(path, snapshot) defaults to max_snapshots=30."""
+        import json
+
+        from src.risk_agent.history import save_snapshot
+
+        history_file = tmp_path / "history.json"
+        for i in range(35):
+            save_snapshot(history_file, self._make_snapshot(number=i))
+
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        assert len(data["snapshots"]) == 30
+
+    def test_repository_stamped_on_snapshot(self, tmp_path):
+        """repository='owner/repo' is stamped onto the persisted snapshot."""
+        from src.risk_agent.history import save_snapshot, load_latest_history
+
+        history_file = tmp_path / "history.json"
+        save_snapshot(history_file, self._make_snapshot(number=1), repository="owner/repo")
+
+        latest = load_latest_history(history_file)
+        assert latest is not None
+        assert latest.get("repository") == "owner/repo"
+
+    def test_load_latest_history_without_repository_filter(self, tmp_path):
+        """load_latest_history(path) returns the latest snapshot overall."""
+        from src.risk_agent.history import save_snapshot, load_latest_history
+
+        history_file = tmp_path / "history.json"
+        save_snapshot(history_file, self._make_snapshot(number=1, repository="repo-a"))
+        save_snapshot(history_file, self._make_snapshot(number=2, repository="repo-b"))
+
+        latest = load_latest_history(history_file)
+        assert latest is not None
+        assert latest["issues"]["2"]["title"] == "Issue 2"
+
+    def test_load_latest_history_repository_filter(self, tmp_path):
+        """load_latest_history(path, repository=...) returns the latest matching snapshot."""
+        from src.risk_agent.history import save_snapshot, load_latest_history
+
+        history_file = tmp_path / "history.json"
+        save_snapshot(history_file, self._make_snapshot(number=1, repository="repo-a"))
+        save_snapshot(history_file, self._make_snapshot(number=2, repository="repo-b"))
+        save_snapshot(history_file, self._make_snapshot(number=3, repository="repo-a"))
+
+        latest_a = load_latest_history(history_file, repository="repo-a")
+        assert latest_a is not None
+        assert latest_a.get("repository") == "repo-a"
+        assert latest_a["issues"]["3"]["title"] == "Issue 3"
+
+    def test_repository_filtering_excludes_other_repository(self, tmp_path):
+        """Snapshots from another repository are excluded by the filter."""
+        from src.risk_agent.history import save_snapshot, load_latest_history
+
+        history_file = tmp_path / "history.json"
+        save_snapshot(history_file, self._make_snapshot(number=1, repository="repo-a"))
+        save_snapshot(history_file, self._make_snapshot(number=2, repository="repo-b"))
+
+        latest_a = load_latest_history(history_file, repository="repo-a")
+        assert latest_a is not None
+        assert latest_a.get("repository") == "repo-a"
+        assert "2" not in latest_a["issues"]
+
+    def test_legacy_snapshot_without_repository_metadata(self, tmp_path):
+        """Legacy snapshots without repository are handled safely."""
+        from src.risk_agent.history import save_snapshot, load_latest_history
+
+        history_file = tmp_path / "history.json"
+        legacy = self._make_snapshot(number=1)  # no "repository" key
+        save_snapshot(history_file, legacy)
+
+        # Filtering by a repository must not match a legacy snapshot.
+        assert load_latest_history(history_file, repository="owner/repo") is None
+        # Without a filter, the legacy snapshot is returned as latest overall.
+        latest = load_latest_history(history_file)
+        assert latest is not None
+        assert latest.get("repository") is None
