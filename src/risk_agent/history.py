@@ -4,10 +4,18 @@ The history layer is intentionally provider-neutral: it can later be backed by
 S3 or another durable store without changing the risk engine.
 """
 import json
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 
 RISK_RANK = {"Low": 0, "Medium": 1, "High": 2}
+
+# Shared lock protecting history read-modify-write transactions. Using a
+# reentrant lock so that callers (e.g. run_pipeline) can safely invoke
+# load_latest_history and save_snapshot without risking self-deadlock.
+_HISTORY_LOCK = RLock()
 
 
 def _snapshot(issues: list[dict], project_summary: dict, repository: str | None = None) -> dict:
@@ -43,17 +51,21 @@ def load_latest_history(
     and starts a first-analysis trajectory instead of comparing across
     repositories. When ``repository`` is omitted, the latest snapshot overall is
     returned for backward compatibility.
+
+    The entire read is guarded by ``_HISTORY_LOCK`` so a concurrent
+    :func:`save_snapshot` cannot expose a torn or partially replaced file.
     """
     history_path = Path(path)
-    if not history_path.exists():
-        return None
-    try:
-        data = json.loads(history_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    snapshots = data.get("snapshots", [])
-    if repository is not None:
-        snapshots = [s for s in snapshots if s.get("repository") == repository]
+    with _HISTORY_LOCK:
+        if not history_path.exists():
+            return None
+        try:
+            data = json.loads(history_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        snapshots = data.get("snapshots", [])
+        if repository is not None:
+            snapshots = [s for s in snapshots if s.get("repository") == repository]
     return snapshots[-1] if snapshots else None
 
 
@@ -125,16 +137,54 @@ def save_snapshot(
     When ``repository`` is provided, it is stamped onto the snapshot so that
     later calls to :func:`load_latest_history` can filter history per
     repository and never compare snapshots from different repositories.
+
+    The complete read-modify-write transaction is guarded by ``_HISTORY_LOCK``
+    so concurrent calls cannot overwrite each other's snapshots. The updated
+    history is written to a temporary file in the same directory and then
+    atomically replaced via :func:`os.replace`, so readers never observe a
+    torn or partially written file.
     """
     history_path = Path(path)
-    try:
-        history_path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        data = {}
-    if repository is not None:
-        snapshot["repository"] = repository
-    snapshots = data.get("snapshots", [])
-    snapshots.append(snapshot)
-    data["snapshots"] = snapshots[-max_snapshots:]
-    history_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _HISTORY_LOCK:
+        try:
+            history_path.parent.mkdir(parents=True, exist_ok=True)
+            data = (
+                json.loads(history_path.read_text(encoding="utf-8"))
+                if history_path.exists()
+                else {}
+            )
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if repository is not None:
+            snapshot["repository"] = repository
+        snapshots = data.get("snapshots", [])
+        snapshots.append(snapshot)
+        data["snapshots"] = snapshots[-max_snapshots:]
+
+        serialized = json.dumps(data, indent=2)
+
+        # Write to a temporary file in the same directory (same volume) so the
+        # replacement is atomic and the existing file is never truncated before
+        # a successful write.
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(history_path.parent),
+                prefix=history_path.name + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp.write(serialized)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = tmp.name
+            os.replace(tmp_path, history_path)
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
