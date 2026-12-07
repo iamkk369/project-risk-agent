@@ -1,7 +1,9 @@
 from unittest.mock import Mock
 
+import json
 import pytest
 import requests
+from threading import Thread
 
 from src.risk_agent.github_tool import (
     fetch_open_issues,
@@ -763,3 +765,138 @@ class TestHistoryPersistence:
         latest = load_latest_history(history_file)
         assert latest is not None
         assert latest.get("repository") is None
+
+    def test_concurrent_save_snapshot_no_lost_snapshots(self, tmp_path):
+        """Concurrent saves never lose snapshots: every write is present."""
+        from src.risk_agent.history import save_snapshot, load_latest_history
+
+        history_file = tmp_path / "history.json"
+        errors = []
+
+        def worker(thread_id):
+            try:
+                for i in range(20):
+                    snapshot = self._make_snapshot(
+                        number=thread_id * 100 + i, repository="owner/repo"
+                    )
+                    save_snapshot(history_file, snapshot, max_snapshots=200, repository="owner/repo")
+            except Exception as exc:  # pragma: no cover - defensive
+                errors.append(exc)
+
+        threads = [Thread(target=worker, args=(t,)) for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"Unexpected errors during concurrent save: {errors}"
+
+        # Read the file directly to count all persisted snapshots.
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        snapshots = data.get("snapshots", [])
+        assert len(snapshots) == 160, f"Expected 160 snapshots, got {len(snapshots)}"
+
+        # Every snapshot must have the repository stamp.
+        for snapshot in snapshots:
+            assert snapshot.get("repository") == "owner/repo"
+
+    def test_concurrent_save_snapshot_valid_json(self, tmp_path):
+        """Concurrent writes always produce valid, parseable JSON."""
+        from src.risk_agent.history import save_snapshot
+
+        history_file = tmp_path / "history.json"
+        errors = []
+
+        def worker(thread_id):
+            try:
+                for i in range(10):
+                    snapshot = self._make_snapshot(
+                        number=thread_id * 10 + i, repository="owner/repo"
+                    )
+                    save_snapshot(history_file, snapshot, max_snapshots=200, repository="owner/repo")
+            except Exception as exc:  # pragma: no cover - defensive
+                errors.append(exc)
+
+        threads = [Thread(target=worker, args=(t,)) for t in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"Unexpected errors during concurrent save: {errors}"
+
+        # The final file must be valid JSON at all times (read it back).
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        assert isinstance(data, dict)
+        assert "snapshots" in data
+        assert len(data["snapshots"]) == 50
+
+    def test_concurrent_save_snapshot_repository_isolation(self, tmp_path):
+        """Concurrent saves for different repositories never mix snapshots."""
+        from src.risk_agent.history import (
+            load_latest_history,
+            save_snapshot,
+        )
+
+        history_file = tmp_path / "history.json"
+        errors = []
+
+        def worker(repo, count):
+            try:
+                for i in range(count):
+                    snapshot = self._make_snapshot(number=i, repository=repo)
+                    save_snapshot(history_file, snapshot, max_snapshots=200, repository=repo)
+            except Exception as exc:  # pragma: no cover - defensive
+                errors.append(exc)
+
+        threads = [
+            Thread(target=worker, args=("repo-a", 25)),
+            Thread(target=worker, args=("repo-b", 25)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"Unexpected errors during concurrent save: {errors}"
+
+        latest_a = load_latest_history(history_file, repository="repo-a")
+        latest_b = load_latest_history(history_file, repository="repo-b")
+
+        assert latest_a is not None
+        assert latest_b is not None
+        assert latest_a.get("repository") == "repo-a"
+        assert latest_b.get("repository") == "repo-b"
+
+        # Each repository's latest must come from its own snapshot set.
+        assert "repository" in latest_a
+        assert "repository" in latest_b
+
+    def test_concurrent_save_snapshot_max_retention(self, tmp_path):
+        """Concurrent saves respect max_snapshots retention bound."""
+        from src.risk_agent.history import save_snapshot
+
+        history_file = tmp_path / "history.json"
+        errors = []
+
+        def worker(thread_id):
+            try:
+                for i in range(10):
+                    snapshot = self._make_snapshot(
+                        number=thread_id * 10 + i, repository="owner/repo"
+                    )
+                    save_snapshot(history_file, snapshot, repository="owner/repo")
+            except Exception as exc:  # pragma: no cover - defensive
+                errors.append(exc)
+
+        threads = [Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"Unexpected errors during concurrent save: {errors}"
+
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        snapshots = data.get("snapshots", [])
+        assert len(snapshots) <= 30, f"Expected at most 30 snapshots, got {len(snapshots)}"

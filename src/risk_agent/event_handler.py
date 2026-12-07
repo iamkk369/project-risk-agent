@@ -11,9 +11,14 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable
 
 SUPPORTED_EVENTS = {"issues", "push", "pull_request"}
+
+# Protect concurrent JSONL appends so that lines written by different
+# webhook handler threads never interleave and each record stays complete.
+_EVENT_LOG_LOCK = Lock()
 
 
 def _utc_now() -> str:
@@ -88,9 +93,15 @@ def handle_github_event(
 
 
 def append_event_log(path: str | os.PathLike[str], event: dict[str, Any]) -> None:
-    """Append a small JSONL audit record for webhook deliveries."""
+    """Append a small JSONL audit record for webhook deliveries.
+
+    The complete parent-directory creation, open, write, and close sequence is
+    guarded by ``_EVENT_LOG_LOCK`` so concurrent handler threads never write
+    interleaved JSONL records.
+    """
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    record = {"timestamp": _utc_now(), **event}
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True) + "\n")
+    with _EVENT_LOG_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        record = {"timestamp": _utc_now(), **event}
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
