@@ -12,4 +12,6 @@ __pycache__/
 risk_report.md
 agentcore/.cli/
 agentcore/cdk.out/
+/.venv312/
+/.risk_history.json.backup.*
 portfolio_risk_report.md
