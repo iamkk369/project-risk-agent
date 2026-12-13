@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import argparse
+from datetime import date
 from dotenv import load_dotenv
 
 from .github_tool import fetch_open_issues, enrich_issues
@@ -109,6 +110,7 @@ def _build_compact_summary(issues: list[dict], project_summary: dict) -> dict:
     high_count = project_summary.get("high_count", 0)
     medium_count = project_summary.get("medium_count", 0)
     low_count = project_summary.get("low_count", 0)
+    unassessed_count = project_summary.get("unassessed_count", 0)
     posture = project_summary.get("posture", "On Track")
     risk_count = project_summary.get("risk_count", 0)
     affected_issue_count = project_summary.get("affected_issue_count", 0)
@@ -131,6 +133,7 @@ def _build_compact_summary(issues: list[dict], project_summary: dict) -> dict:
         "high_count": high_count,
         "medium_count": medium_count,
         "low_count": low_count,
+        "unassessed_count": unassessed_count,
         "posture": posture,
         "risk_count": risk_count,
         "affected_issue_count": affected_issue_count,
@@ -149,7 +152,7 @@ def _run_pipeline_with_state(repo: str | None = None) -> tuple[str, dict]:
     github_token, github_repo = _get_runtime_config(repo)
 
     issues = fetch_open_issues(github_repo, github_token)
-    issues = enrich_issues(issues)
+    issues = enrich_issues(issues, reference_date=date.today())
     issues = analyze_all(issues)
     project_summary = summarize_project_risk(issues)
     issues = enrich_decision_support(issues, project_summary)
@@ -185,22 +188,23 @@ def run_portfolio() -> str:
     repos = parse_project_repos(os.getenv("PROJECT_REPOS"))
     if not repos:
         raise RuntimeError("Set PROJECT_REPOS to a comma-separated list of owner/repo values.")
+    reference_date = date.today()
     results, _, report = analyze_portfolio(
         repos,
         lambda project_repo: {
             "summary": summarize_project_risk(
-                _analyze_project_for_portfolio(project_repo)
+                _analyze_project_for_portfolio(project_repo, reference_date)
             )
         },
     )
     return report
 
 
-def _analyze_project_for_portfolio(repo: str) -> list[dict]:
+def _analyze_project_for_portfolio(repo: str, reference_date: date | None = None) -> list[dict]:
     """Run deterministic analysis for one repository without writing its report."""
     github_token = _get_github_token()
     issues = fetch_open_issues(repo, github_token)
-    issues = enrich_issues(issues)
+    issues = enrich_issues(issues, reference_date=reference_date)
     return analyze_all(issues)
 
 def _safe_print(text: str) -> None:
@@ -241,6 +245,7 @@ def _gemini_prompt_for_compact_summary(compact: dict) -> str:
     high = compact.get("high_count", 0)
     medium = compact.get("medium_count", 0)
     low = compact.get("low_count", 0)
+    unassessed = compact.get("unassessed_count", 0)
     posture = compact.get("posture", "On Track")
     risk_count = compact.get("risk_count", 0)
     affected = compact.get("affected_issue_count", 0)
@@ -253,7 +258,8 @@ def _gemini_prompt_for_compact_summary(compact: dict) -> str:
     # Build evidence summary - only what's actually known, no issue details
     evidence_parts = [
         f"Repository has {total} total issues analyzed.",
-        f"Risk distribution: {high} High, {medium} Medium, {low} Low.",
+        f"Risk distribution: {high} High, {medium} Medium, {low} Low, "
+        f"{unassessed} Unassessed.",
         f"Project posture: {posture}.",
         f"Risk-bearing issues: {risk_count} of {total}.",
     ]
