@@ -3,14 +3,22 @@ from unittest.mock import Mock
 import json
 import pytest
 import requests
+import re
+import sys
+import types
 from threading import Thread
+from datetime import date
 
 from src.risk_agent.github_tool import (
     fetch_open_issues,
     parse_dependencies,
+    parse_due_date,
+    parse_deadline_data,
+    enrich_issues,
 )
 from src.risk_agent.report import generate_report
 from src.risk_agent.risk_engine import analyze_all, calculate_risk, summarize_project_risk
+from src.risk_agent.decision_support import enrich_decision_support
 
 
 def make_issue(number, **overrides):
@@ -906,37 +914,133 @@ class TestHistoryPersistence:
 @pytest.mark.gemini
 def test_gemini_success_preserves_report_and_summary(monkeypatch, capsys):
     """Successful Gemini run keeps the deterministic report and adds the summary."""
-    pass
+    from src.risk_agent import main
+
+    monkeypatch.setattr(main, "_run_pipeline_with_state", lambda repo=None: (
+        "# Deterministic Report",
+        {
+            "issues": [make_issue(1, risk_level="Unassessed", deadline_status="missing")],
+            "project_summary": {
+                "total_issues": 1,
+                "high_count": 0,
+                "medium_count": 0,
+                "low_count": 0,
+                "unassessed_count": 1,
+                "posture": "Unassessed",
+            },
+        },
+    ))
+    monkeypatch.setattr(main, "get_credential", lambda *args: "test-key")
+
+    strands = types.ModuleType("strands")
+    models = types.ModuleType("strands.models")
+    gemini = types.ModuleType("strands.models.gemini")
+
+    class FakeAgent:
+        def __init__(self, model=None):
+            pass
+
+        def __call__(self, prompt):
+            assert "1 Unassessed" in prompt
+            return "Executive interpretation"
+
+    class FakeGeminiModel:
+        def __init__(self, **kwargs):
+            pass
+
+    strands.Agent = FakeAgent
+    gemini.GeminiModel = FakeGeminiModel
+    monkeypatch.setitem(sys.modules, "strands", strands)
+    monkeypatch.setitem(sys.modules, "strands.models", models)
+    monkeypatch.setitem(sys.modules, "strands.models.gemini", gemini)
+
+    main.run_with_agent("example/repo")
+    output = capsys.readouterr().out
+    assert "# Deterministic Report" in output
+    assert "Executive interpretation" in output
 
 @pytest.mark.gemini
 def test_gemini_no_api_key_falls_back_to_deterministic_report(monkeypatch, capsys):
     """Missing GEMINI_API_KEY degrades gracefully to the deterministic report."""
-    pass
+    from src.risk_agent import main
+
+    pipeline_calls = []
+    monkeypatch.setattr(main, "_run_pipeline_with_state", lambda repo=None: (
+        pipeline_calls.append(repo) or "# Deterministic Report",
+        {"issues": [], "project_summary": {"total_issues": 0}},
+    ))
+    monkeypatch.setattr(main, "get_credential", lambda *args: None)
+
+    strands = types.ModuleType("strands")
+    gemini = types.ModuleType("strands.models.gemini")
+    models = types.ModuleType("strands.models")
+    strands.Agent = object
+    gemini.GeminiModel = object
+    monkeypatch.setitem(sys.modules, "strands", strands)
+    monkeypatch.setitem(sys.modules, "strands.models", models)
+    monkeypatch.setitem(sys.modules, "strands.models.gemini", gemini)
+
+    main.run_with_agent("example/repo")
+    assert pipeline_calls == ["example/repo"]
+    output = capsys.readouterr().out
+    assert "executive summary omitted" in output
+    assert "# Deterministic Report" in output
+
 
 @pytest.mark.gemini
-def test_gemini_context_window_overflow_exception_handled(monkeypatch, capsys):
-    """ContextWindowOverflowException is caught safely; deterministic report survives."""
-    pass
+@pytest.mark.parametrize(
+    "exception_name",
+    ["ContextWindowOverflowException", "MaxTokensReachedException", "RuntimeError"],
+)
+def test_gemini_exceptions_preserve_deterministic_report(
+    monkeypatch, capsys, exception_name
+):
+    """Gemini failures preserve the report and execute the pipeline only once."""
+    from src.risk_agent import main
 
-@pytest.mark.gemini
-def test_gemini_max_tokens_reached_exception_handled(monkeypatch, capsys):
-    """MaxTokensReachedException is caught safely; deterministic report survives."""
-    pass
+    pipeline_calls = []
+    monkeypatch.setattr(main, "_run_pipeline_with_state", lambda repo=None: (
+        pipeline_calls.append(repo) or "# Deterministic Report",
+        {
+            "issues": [],
+            "project_summary": {
+                "total_issues": 0,
+                "high_count": 0,
+                "medium_count": 0,
+                "low_count": 0,
+                "unassessed_count": 0,
+            },
+        },
+    ))
+    monkeypatch.setattr(main, "get_credential", lambda *args: "test-key")
 
-@pytest.mark.gemini
-def test_gemini_general_api_exception_handled(monkeypatch, capsys):
-    """A general Gemini/API exception is caught safely; deterministic report survives."""
-    pass
+    strands = types.ModuleType("strands")
+    models = types.ModuleType("strands.models")
+    gemini = types.ModuleType("strands.models.gemini")
 
-@pytest.mark.gemini
-def test_gemini_token_exceptions_report_distinct_class_names(monkeypatch, capsys):
-    """MaxTokensReachedException and ContextWindowOverflowException are distinct classes; each exception reports its own actual class name rather than a generic label."""
-    pass
+    class FakeGeminiModel:
+        def __init__(self, **kwargs):
+            pass
 
-@pytest.mark.gemini
-def test_gemini_pipeline_executes_once_on_exception(monkeypatch, capsys):
-    """Across every exception type the deterministic pipeline runs exactly once; no second pipeline execution (and no duplicate GitHub fetch, report generation, or history snapshot) may occur."""
-    pass
+    class FakeAgent:
+        def __init__(self, model=None):
+            pass
+
+        def __call__(self, prompt):
+            exc_type = type(exception_name, (Exception,), {})
+            raise exc_type("simulated Gemini failure")
+
+    strands.Agent = FakeAgent
+    gemini.GeminiModel = FakeGeminiModel
+    monkeypatch.setitem(sys.modules, "strands", strands)
+    monkeypatch.setitem(sys.modules, "strands.models", models)
+    monkeypatch.setitem(sys.modules, "strands.models.gemini", gemini)
+
+    main.run_with_agent("example/repo")
+    assert pipeline_calls == ["example/repo"]
+    output = capsys.readouterr().out
+    assert "# Deterministic Report" in output
+    assert exception_name in output
 
 # AgentCore regression test (NOT marked with gemini)
 def test_agentcore_get_project_risk_report_returns_str(monkeypatch):
@@ -947,4 +1051,285 @@ def test_agentcore_get_project_risk_report_returns_str(monkeypatch):
     * no real GitHub or Gemini API request is made,
     * the deterministic pipeline executes exactly once.
     """
-    pass
+    bedrock_package = types.ModuleType("bedrock_agentcore")
+    bedrock = types.ModuleType("bedrock_agentcore.runtime")
+
+    class FakeApp:
+        def entrypoint(self, fn):
+            return fn
+
+        def run(self):
+            pass
+
+    bedrock.BedrockAgentCoreApp = FakeApp
+    monkeypatch.setitem(sys.modules, "bedrock_agentcore", bedrock_package)
+    monkeypatch.setitem(
+        sys.modules,
+        "bedrock_agentcore.runtime",
+        bedrock,
+    )
+
+    strands = types.ModuleType("strands")
+    strands.tool = lambda fn=None: (fn if fn is not None else lambda decorated: decorated)
+    models = types.ModuleType("strands.models")
+    gemini = types.ModuleType("strands.models.gemini")
+
+    class FakeAgent:
+        def __init__(self, tools=None, model=None):
+            pass
+
+        def __call__(self, prompt):
+            return "# Deterministic Report"
+
+    class FakeGeminiModel:
+        def __init__(self, **kwargs):
+            pass
+
+    strands.Agent = FakeAgent
+    gemini.GeminiModel = FakeGeminiModel
+    monkeypatch.setitem(sys.modules, "strands", strands)
+    monkeypatch.setitem(sys.modules, "strands.models", models)
+    monkeypatch.setitem(sys.modules, "strands.models.gemini", gemini)
+
+    sys.modules.pop("src.risk_agent.agentcore_app", None)
+    from src.risk_agent import agentcore_app
+
+    monkeypatch.setattr(agentcore_app, "get_credential", lambda *args: "test-key")
+    monkeypatch.setattr(agentcore_app, "run_pipeline", lambda repo=None: "# Deterministic Report")
+
+    response = agentcore_app.project_risk_agent({
+        "prompt": "Analyze the project",
+        "repository": "example/repo",
+    })
+    assert isinstance(response["response"], str)
+    assert "# Deterministic Report" in response["response"]
+
+
+def test_local_mode_writes_and_prints_deterministic_report(monkeypatch, tmp_path, capsys):
+    from src.risk_agent import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "run_pipeline", lambda repo=None: "# Deterministic Report")
+    main.run_local("example/repo")
+    output = capsys.readouterr().out
+    assert "# Deterministic Report" in output
+    assert "[Saved to risk_report.md]" in output
+    assert (tmp_path / "risk_report.md").read_text(encoding="utf-8") == "# Deterministic Report"
+
+
+# M0.5.1 deadline data-quality tests
+
+def test_parse_deadline_data_valid_and_missing():
+    assert parse_deadline_data("Due: 2026-12-20")["status"] == "valid"
+    assert parse_deadline_data("No deadline specified")["status"] == "missing"
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ("Due: not-a-date", "invalid"),
+        ("Due: 2026-02-30", "invalid"),
+        ("Due: 2026-12-20\nDue: 2026-12-21", "ambiguous"),
+        ("Due: 2026-12-20\nDue: 2026-12-20", "valid"),
+        ("Due: 2026-12-20\nDue: impossible", "ambiguous"),
+    ],
+)
+def test_parse_deadline_data_invalid_ambiguous_and_duplicate(body, status):
+    result = parse_deadline_data(body)
+    assert result["status"] == status
+    if status == "valid":
+        assert result["due_date"] == "2026-12-20"
+        assert result["deadline_dates"] == ["2026-12-20"]
+
+
+def test_parse_deadline_data_case_insensitive_and_legacy_contract():
+    result = parse_deadline_data("dUE: 2026-09-12")
+    assert result == {
+        "status": "valid",
+        "due_date": "2026-09-12",
+        "deadline_dates": ["2026-09-12"],
+        "deadline_warning": None,
+    }
+    legacy_match = parse_due_date("Due: 2026-09-12")
+    assert isinstance(legacy_match, re.Match)
+    assert legacy_match.group(1) == "2026-09-12"
+    impossible_match = parse_due_date("Due: 2026-02-30")
+    assert isinstance(impossible_match, re.Match)
+    assert impossible_match.group(1) == "2026-02-30"
+    assert parse_due_date("Due: not-a-date") is None
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_overdue", "expected_until"),
+    [
+        ("Due: 2026-12-12", True, None),
+        ("Due: 2026-12-13", False, 0),
+        ("Due: 2026-12-14", False, 1),
+        ("Due: 2026-12-15", False, 2),
+        ("Due: 2026-12-16", False, 3),
+        ("No deadline", False, None),
+        ("Due: impossible", False, None),
+        ("Due: 2026-12-14\nDue: 2026-12-15", False, None),
+    ],
+)
+def test_enrich_issues_deadline_calculations(body, expected_overdue, expected_until):
+    issues = [{"number": 1, "title": "Deadline", "body": body, "url": "https://example.test/1"}]
+    enrich_issues(issues, reference_date=date(2026, 12, 13))
+
+    issue = issues[0]
+    assert issue["is_overdue"] is expected_overdue
+    assert issue["days_until_due"] == expected_until
+    if issue["deadline_status"] in {"missing", "invalid", "ambiguous"}:
+        assert issue["due_date"] is None
+
+
+def test_enrich_issues_uses_one_injected_reference_date():
+    issues = [
+        {"number": 1, "title": "One", "body": "Due: 2026-12-13", "url": ""},
+        {"number": 2, "title": "Two", "body": "Due: 2026-12-14", "url": ""},
+    ]
+    enrich_issues(issues, reference_date=date(2026, 12, 13))
+    assert [issue["days_until_due"] for issue in issues] == [0, 1]
+    assert all(issue["deadline_status"] == "valid" for issue in issues)
+
+
+def test_missing_deadline_is_unassessed_unless_other_evidence_exists():
+    issue = make_issue(1, deadline_status="missing")
+    risk = calculate_risk(issue, {})
+    assert risk["level"] == "Unassessed"
+
+    isolated = make_issue(2, deadline_status="missing")
+    analyze_all([isolated])
+    assert isolated["risk_level"] == "Unassessed"
+
+    legacy_low = make_issue(3)
+    analyze_all([legacy_low])
+    assert legacy_low["risk_level"] == "Low"
+
+
+def test_missing_deadline_can_still_use_dependency_or_valid_deadline_evidence():
+    downstream = make_issue(
+        1,
+        title="Root",
+        deadline_status="missing",
+        blocks=[2],
+        is_overdue=True,
+        days_overdue=3,
+    )
+    leaf = make_issue(2, title="Leaf", deadline_status="missing")
+    analyze_all([downstream, leaf])
+    assert downstream["risk_level"] == "High"
+    assert leaf["risk_level"] == "High"
+
+    multi = make_issue(
+        3,
+        title="Multi",
+        deadline_status="invalid",
+        blocks=[4, 5],
+    )
+    analyze_all([multi, make_issue(4), make_issue(5)])
+    assert multi["risk_level"] == "Medium"
+
+
+def test_unassessed_is_excluded_from_low_and_project_counts_are_complete():
+    issues = [
+        make_issue(1, deadline_status="missing"),
+        make_issue(2, deadline_status="invalid"),
+        make_issue(3, deadline_status="valid", days_until_due=3, is_overdue=False),
+    ]
+    analyze_all(issues)
+    summary = summarize_project_risk(issues)
+    assert summary["unassessed_count"] == 2
+    assert summary["low_count"] == 1
+    assert summary["risk_count"] == 0
+    assert summary["posture"] == "Unassessed"
+
+
+def test_decision_support_flags_today_missing_ambiguous_and_unassessed():
+    today_issue = make_issue(
+        1,
+        deadline_status="valid",
+        days_until_due=0,
+        is_overdue=False,
+        risk_level="Low",
+    )
+    missing_issue = make_issue(2, deadline_status="missing", risk_level="Unassessed")
+    ambiguous_issue = make_issue(3, deadline_status="ambiguous", risk_level="Unassessed")
+    issues = [today_issue, missing_issue, ambiguous_issue]
+    project_summary = summarize_project_risk(issues)
+    enrich_decision_support(issues, project_summary)
+
+    assert today_issue["urgency"] == "Urgent"
+    assert today_issue["is_overdue"] is False
+    assert "missing" in missing_issue["decision"].lower()
+    assert "ambiguous" in ambiguous_issue["decision"].lower()
+    assert missing_issue["decision_priority"] is not None
+    assert ambiguous_issue["decision_priority"] is not None
+
+
+def test_decision_support_sorting_is_deterministic_and_blockers_keep_priority():
+    blocker = make_issue(
+        1,
+        risk_level="High",
+        is_overdue=True,
+        downstream_count=2,
+        critical_chain_length=3,
+    )
+    unassessed = make_issue(2, risk_level="Unassessed", deadline_status="missing")
+    medium = make_issue(3, risk_level="Medium", downstream_count=1)
+    issues = [unassessed, medium, blocker]
+    project_summary = summarize_project_risk(issues)
+    enrich_decision_support(issues, project_summary)
+    assert project_summary["recommended_focus_issue"] == 1
+    assert project_summary["recommended_focus_order"][0] == 1
+    assert blocker["decision_priority"] == 1
+
+
+def test_report_distinguishes_missing_invalid_ambiguous_and_unassessed():
+    issues = [
+        make_issue(1, deadline_status="missing", due_date=None, risk_level="Unassessed",
+                   risk_reason="Missing deadline.", recommended_action="Clarify."),
+        make_issue(2, deadline_status="invalid", due_date=None, risk_level="Unassessed",
+                   risk_reason="Invalid deadline.", recommended_action="Clarify."),
+        make_issue(3, deadline_status="ambiguous", due_date=None, risk_level="Unassessed",
+                   risk_reason="Ambiguous deadline.", recommended_action="Clarify.",
+                   deadline_warning="Multiple distinct deadline candidates."),
+    ]
+    report = generate_report(issues, "example/repo")
+    assert "- **Due:** missing" in report
+    assert "- **Due:** invalid" in report
+    assert "- **Due:** ambiguous" in report
+    assert "## ⚪ UNASSESSED" in report
+    assert "**Unassessed issues:** 3" in report
+
+
+def test_history_and_portfolio_accept_unassessed_state():
+    from src.risk_agent.history import compare_history
+    from src.risk_agent.portfolio import summarize_portfolio
+
+    previous = {
+        "timestamp": "2026-12-12T00:00:00+00:00",
+        "project": {"posture": "Unassessed"},
+        "issues": {"1": {"title": "One", "risk_level": "Unassessed"}},
+    }
+    issues = [make_issue(1, title="One", risk_level="Unassessed")]
+    result = compare_history(
+        previous,
+        issues,
+        {"posture": "Unassessed", "risk_count": 0, "affected_issue_count": 0, "bottleneck_issue": None},
+    )
+    assert result["project_change"] == "Unchanged: Unassessed"
+
+    portfolio = summarize_portfolio([
+        {"repo": "one/repo", "summary": {
+            "posture": "Unassessed",
+            "high_count": 0,
+            "medium_count": 0,
+            "low_count": 1,
+            "unassessed_count": 1,
+            "affected_issue_count": 0,
+            "bottleneck_downstream_count": 0,
+        }}
+    ])
+    assert portfolio["unassessed_projects"] == 1
+    assert portfolio["overall_posture"] == "Unassessed"

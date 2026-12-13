@@ -36,15 +36,22 @@ def generate_report(issues: list[dict], repo: str, trajectory: dict | None = Non
     high = [i for i in issues if i["risk_level"] == "High"]
     medium = [i for i in issues if i["risk_level"] == "Medium"]
     low = [i for i in issues if i["risk_level"] == "Low"]
+    unassessed = [i for i in issues if i["risk_level"] == "Unassessed"]
 
     lines = []
     lines.append(f"# Project Risk Report — {repo}")
     lines.append(f"**Date:** {date.today().isoformat()}\n")
     summary = summarize_project_risk(issues)
-    lines.append(f"🔴 {len(high)} High Risk &nbsp;&nbsp; 🟡 {len(medium)} Medium Risk &nbsp;&nbsp; 🟢 {len(low)} On Track\n")
+    lines.append(
+        f"🔴 {len(high)} High Risk &nbsp;&nbsp; "
+        f"🟡 {len(medium)} Medium Risk &nbsp;&nbsp; "
+        f"🟢 {len(low)} On Track &nbsp;&nbsp; "
+        f"⚪ {len(unassessed)} Unassessed\n"
+    )
     lines.append("## Project Health\n")
     lines.append(f"- **Posture:** {summary['posture']}")
     lines.append(f"- **Risk-bearing issues:** {summary['risk_count']} of {summary['total_issues']}")
+    lines.append(f"- **Unassessed issues:** {summary['unassessed_count']}")
     lines.append(f"- **Downstream issues exposed by risk:** {summary['affected_issue_count']}")
     if summary["bottleneck_issue"] is not None:
         lines.append(
@@ -73,8 +80,21 @@ def generate_report(issues: list[dict], repo: str, trajectory: dict | None = Non
         lines.append(f"## {RISK_EMOJI[group[0]['risk_level']]} {label}\n")
         for issue in group:
             lines.append(f"### #{issue['number']} — {issue['title']}")
-            due_str = issue["due_date"] or "no due date"
+            deadline_status = issue.get("deadline_status")
+            if issue.get("due_date"):
+                due_str = issue["due_date"] + " (valid)"
+            elif deadline_status == "missing":
+                due_str = "missing"
+            elif deadline_status == "invalid":
+                due_str = "invalid"
+            elif deadline_status == "ambiguous":
+                due_str = "ambiguous"
+            else:
+                due_str = "no due date"
             lines.append(f"- **Due:** {due_str}")
+            warning = issue.get("deadline_warning")
+            if warning:
+                lines.append(f"- **Deadline warning:** {warning}")
             lines.append(f"- **Downstream impact:** {issue.get('downstream_count', 0)} issue(s)")
             if issue.get("critical_chain_length", 1) > 1:
                 lines.append(f"- **Dependency chain depth:** {issue['critical_chain_length']} level(s)")
@@ -90,5 +110,29 @@ def generate_report(issues: list[dict], repo: str, trajectory: dict | None = Non
         lines.append(f"{len(low)} issue(s) currently show no significant delivery risk:\n")
         for issue in low:
             lines.append(f"- #{issue['number']} {issue['title']}")
+
+    if unassessed:
+        lines.append(f"\n## ⚪ UNASSESSED\n")
+        lines.append(
+            f"{len(unassessed)} issue(s) do not have sufficient verified evidence "
+            "for a High, Medium, or Low classification:\n"
+        )
+        for issue in unassessed:
+            status = issue.get("deadline_status", "deadline evidence unavailable")
+            lines.append(
+                f"- #{issue['number']} {issue['title']} — "
+                f"deadline status: {status}"
+            )
+            if status == "missing":
+                lines.append("- **Due:** missing")
+            elif status == "invalid":
+                lines.append("- **Due:** invalid")
+            elif status == "ambiguous":
+                lines.append("- **Due:** ambiguous")
+            elif issue.get("due_date"):
+                lines.append(f"- **Due:** {issue['due_date']} (valid)")
+            if issue.get("deadline_warning"):
+                lines.append(f"  - Warning: {issue['deadline_warning']}")
+            lines.append(f"  - Recommended action: {issue.get('decision', issue['recommended_action'])}")
 
     return "\n".join(lines)

@@ -47,10 +47,17 @@ def calculate_risk(issue: dict, issue_lookup: dict) -> dict:
 
     elif not is_overdue and impact_count >= 2:
         level = "Medium"
-        reason = (
-            f"On track but has downstream impact on {impact_count} issue(s). "
-            "A delay here could cascade."
-        )
+        deadline_status = issue.get("deadline_status")
+        if deadline_status in {"missing", "invalid", "ambiguous"}:
+            reason = (
+                f"Verified downstream impact affects {impact_count} issue(s), "
+                f"but {deadline_status} deadline evidence prevents a deadline assessment."
+            )
+        else:
+            reason = (
+                f"On track but has downstream impact on {impact_count} issue(s). "
+                "A delay here could cascade."
+            )
         if blocked_titles:
             reason += f" Directly blocks: {', '.join(blocked_titles)}."
         if critical_chain_length > 1:
@@ -66,9 +73,23 @@ def calculate_risk(issue: dict, issue_lookup: dict) -> dict:
         action = "Confirm completion plan with owner before the deadline."
 
     else:
-        level = "Low"
-        reason = "On track with no significant downstream dependency risk."
-        action = "No action needed."
+        deadline_status = issue.get("deadline_status")
+        if deadline_status in {"missing", "invalid", "ambiguous"}:
+            level = "Unassessed"
+            status_label = {
+                "missing": "Missing deadline",
+                "invalid": "Invalid deadline",
+                "ambiguous": "Ambiguous deadline",
+            }[deadline_status]
+            reason = (
+                f"{status_label}; insufficient verified evidence for a "
+                "defensible High, Medium, or Low classification."
+            )
+            action = "Clarify the deadline and verify whether dependency exposure changes the risk."
+        else:
+            level = "Low"
+            reason = "On track with no significant downstream dependency risk."
+            action = "No action needed."
 
     return {
         "level": level,
@@ -78,7 +99,7 @@ def calculate_risk(issue: dict, issue_lookup: dict) -> dict:
 
 
 def _risk_rank(level: str) -> int:
-    return {"Low": 0, "Medium": 1, "High": 2}[level]
+    return {"Unassessed": -1, "Low": 0, "Medium": 1, "High": 2}[level]
 
 
 def _build_dependency_graph(issues: list[dict]) -> dict[int, set[int]]:
@@ -218,7 +239,7 @@ def summarize_project_risk(issues: list[dict]) -> dict:
     """Build a deterministic project-level risk summary from analyzed issues."""
     total = len(issues)
     counts = {level: sum(1 for i in issues if i.get("risk_level") == level)
-              for level in ("High", "Medium", "Low")}
+              for level in ("High", "Medium", "Low", "Unassessed")}
 
     high = [i for i in issues if i.get("risk_level") == "High"]
     medium = [i for i in issues if i.get("risk_level") == "Medium"]
@@ -245,6 +266,8 @@ def summarize_project_risk(issues: list[dict]) -> dict:
         posture = "Critical"
     elif medium:
         posture = "Watch"
+    elif counts["Unassessed"]:
+        posture = "Unassessed"
     else:
         posture = "On Track"
 
@@ -254,6 +277,7 @@ def summarize_project_risk(issues: list[dict]) -> dict:
         "high_count": counts["High"],
         "medium_count": counts["Medium"],
         "low_count": counts["Low"],
+        "unassessed_count": counts["Unassessed"],
         "risk_count": len(risky),
         "affected_issue_count": len(affected),
         "affected_issue_numbers": affected,

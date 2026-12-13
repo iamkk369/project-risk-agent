@@ -9,7 +9,11 @@ from .risk_engine import _risk_rank
 
 def enrich_decision_support(issues: list[dict], project_summary: dict) -> list[dict]:
     """Attach urgency, impact, consequence and decision priority to each issue."""
-    risky = [i for i in issues if i.get("risk_level") in {"High", "Medium"}]
+    risky = [
+        i
+        for i in issues
+        if i.get("risk_level") in {"High", "Medium", "Unassessed"}
+    ]
 
     def priority_key(issue: dict) -> tuple:
         return (
@@ -30,6 +34,8 @@ def enrich_decision_support(issues: list[dict], project_summary: dict) -> list[d
         chain = issue.get("critical_chain_length", 1)
         overdue = issue.get("is_overdue", False)
         upstream_blockers = issue.get("upstream_blockers", [])
+        deadline_status = issue.get("deadline_status")
+        days_until_due = issue.get("days_until_due")
 
         if level == "High":
             urgency = "Immediate"
@@ -43,12 +49,29 @@ def enrich_decision_support(issues: list[dict], project_summary: dict) -> list[d
                 f"A delay could cascade into {downstream} downstream issue(s)"
                 if downstream else "Further delay could turn this into a higher-severity risk"
             )
+        elif level == "Unassessed":
+            urgency = "Clarification needed"
+            consequence = (
+                "The classification is uncertain until deadline or dependency evidence is clarified."
+            )
+        elif days_until_due == 0:
+            urgency = "Urgent"
+            consequence = "The deadline is today; a delay may create delivery pressure."
         else:
             urgency = "Routine"
             consequence = "No significant delivery consequence is currently indicated."
 
         if overdue:
             decision = "Escalate and establish a recovery plan."
+        elif level == "Unassessed":
+            status_label = {
+                "missing": "the deadline is missing",
+                "invalid": "the deadline is invalid",
+                "ambiguous": "the deadline is ambiguous",
+            }.get(deadline_status, "verified deadline evidence is insufficient")
+            decision = (
+                f"Clarify {status_label} and confirm whether downstream work creates a blocker."
+            )
         elif upstream_blockers and level == "High":
             blocker_text = ", ".join(f"#{n}" for n in upstream_blockers[:3])
             decision = (

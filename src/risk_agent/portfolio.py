@@ -10,7 +10,7 @@ from collections import Counter
 from typing import Callable
 
 
-PostureRank = {"On Track": 0, "Watch": 1, "Critical": 2}
+PostureRank = {"On Track": 0, "Unassessed": 1, "Watch": 2, "Critical": 3}
 
 
 def parse_project_repos(value: str | None) -> list[str]:
@@ -32,7 +32,8 @@ def summarize_portfolio(results: list[dict]) -> dict:
     counts = Counter(result["summary"]["posture"] for result in results)
     critical = [r for r in results if r["summary"]["posture"] == "Critical"]
     watch = [r for r in results if r["summary"]["posture"] == "Watch"]
-    attention = critical + watch
+    unassessed = [r for r in results if r["summary"]["posture"] == "Unassessed"]
+    attention = critical + watch + unassessed
     attention.sort(
         key=lambda r: (
             PostureRank[r["summary"]["posture"]],
@@ -42,12 +43,21 @@ def summarize_portfolio(results: list[dict]) -> dict:
         ),
         reverse=True,
     )
-    overall = "Critical" if critical else "Watch" if watch else "On Track"
+    overall = (
+        "Critical"
+        if critical
+        else "Watch"
+        if watch
+        else "Unassessed"
+        if unassessed
+        else "On Track"
+    )
     return {
         "project_count": len(results),
         "critical_projects": counts["Critical"],
         "watch_projects": counts["Watch"],
         "on_track_projects": counts["On Track"],
+        "unassessed_projects": counts["Unassessed"],
         "overall_posture": overall,
         "priority_projects": [r["repo"] for r in attention],
     }
@@ -63,6 +73,7 @@ def generate_portfolio_report(results: list[dict]) -> str:
         (
             f"**Portfolio breakdown:** {portfolio['critical_projects']} Critical, "
             f"{portfolio['watch_projects']} Watch, "
+            f"{portfolio['unassessed_projects']} Unassessed, "
             f"{portfolio['on_track_projects']} On Track"
         ),
         "",

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 
-RISK_RANK = {"Low": 0, "Medium": 1, "High": 2}
+RISK_RANK = {"Unassessed": -1, "Low": 0, "Medium": 1, "High": 2}
 
 # Shared lock protecting history read-modify-write transactions. Using a
 # reentrant lock so that callers (e.g. run_pipeline) can safely invoke
@@ -27,6 +27,7 @@ def _snapshot(issues: list[dict], project_summary: dict, repository: str | None 
             "risk_count": project_summary["risk_count"],
             "affected_issue_count": project_summary["affected_issue_count"],
             "bottleneck_issue": project_summary["bottleneck_issue"],
+            "unassessed_count": project_summary.get("unassessed_count", 0),
         },
         "issues": {
             str(issue["number"]): {
