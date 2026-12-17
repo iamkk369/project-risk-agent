@@ -94,7 +94,10 @@ def fetch_open_issues(repo: str, token: str) -> list[dict]:
 
 
 def parse_due_date(body: str) -> date | None:
-    """Extract a due date from issue body text like 'Due: 2026-09-12'."""
+    """Extract a due date from issue body text like 'Due: 2026-09-12'.
+
+    Preserved for backward compatibility. Returns a ``date`` or ``None``.
+    """
     match = re.search(r"Due:\s*(\d{4}-\d{2}-\d{2})", body, re.IGNORECASE)
     if not match:
         return None
@@ -102,6 +105,82 @@ def parse_due_date(body: str) -> date | None:
         return datetime.strptime(match.group(1), "%Y-%m-%d").date()
     except ValueError:
         return None
+
+
+def parse_deadline(body: str) -> dict:
+    """Parse deadline information from issue body text.
+
+    Returns a dict with:
+        status: "valid" | "missing" | "invalid" | "ambiguous"
+        due_date: "YYYY-MM-DD" or None
+        deadline_dates: list of date strings
+        deadline_warning: str or None
+    """
+    matches = re.findall(r"Due:\s*(\d{4}-\d{2}-\d{2})", body, re.IGNORECASE)
+
+    if not matches:
+        return {
+            "status": "missing",
+            "due_date": None,
+            "deadline_dates": [],
+            "deadline_warning": None,
+        }
+
+    valid_dates = []
+    invalid_candidates = []
+    for candidate in matches:
+        try:
+            datetime.strptime(candidate, "%Y-%m-%d").date()
+            valid_dates.append(candidate)
+        except ValueError:
+            invalid_candidates.append(candidate)
+
+    # Deduplicate valid dates while preserving first-seen order
+    seen: set[str] = set()
+    unique_valid: list[str] = []
+    for d in valid_dates:
+        if d not in seen:
+            seen.add(d)
+            unique_valid.append(d)
+
+    if invalid_candidates:
+        # Mixed valid and invalid, or all invalid: unresolved
+        return {
+            "status": "invalid",
+            "due_date": None,
+            "deadline_dates": [],
+            "deadline_warning": (
+                "Deadline contains invalid or ambiguous date candidates; "
+                "cannot determine a single reliable due date."
+            ),
+        }
+
+    if len(unique_valid) == 0:
+        return {
+            "status": "invalid",
+            "due_date": None,
+            "deadline_dates": [],
+            "deadline_warning": "No valid calendar dates found.",
+        }
+
+    if len(unique_valid) > 1:
+        return {
+            "status": "ambiguous",
+            "due_date": None,
+            "deadline_dates": unique_valid,
+            "deadline_warning": (
+                f"Multiple deadline candidates found: {', '.join(unique_valid)}. "
+                "Cannot select a single date automatically."
+            ),
+        }
+
+    # Exactly one valid date
+    return {
+        "status": "valid",
+        "due_date": unique_valid[0],
+        "deadline_dates": unique_valid,
+        "deadline_warning": None,
+    }
 
 
 def parse_dependencies(body: str) -> dict:
@@ -121,18 +200,27 @@ def parse_dependencies(body: str) -> dict:
     return {"blocks": blocks, "blocked_by": blocked_by}
 
 
-def enrich_issues(issues: list[dict]) -> list[dict]:
-    """Attach parsed due_date and dependency info to each issue dict."""
-    today = date.today()
+def enrich_issues(issues: list[dict], reference_date: date | None = None) -> list[dict]:
+    """Attach parsed due_date, deadline metadata, and dependency info to each issue dict.
+
+    All issues in one analysis run share the same ``reference_date`` so that
+    deadline calculations are consistent within the run.
+    """
+    today = reference_date or date.today()
     for issue in issues:
-        due = parse_due_date(issue["body"])
+        deadline_info = parse_deadline(issue["body"])
         deps = parse_dependencies(issue["body"])
 
-        issue["due_date"] = due.isoformat() if due else None
+        issue["due_date"] = deadline_info["due_date"]
+        issue["deadline_status"] = deadline_info["status"]
+        issue["deadline_dates"] = deadline_info["deadline_dates"]
+        issue["deadline_warning"] = deadline_info["deadline_warning"]
         issue["blocks"] = deps["blocks"]
         issue["blocked_by"] = deps["blocked_by"]
 
-        if due:
+        status = deadline_info["status"]
+        if status == "valid":
+            due = datetime.strptime(deadline_info["due_date"], "%Y-%m-%d").date()
             days_overdue = (today - due).days
             issue["is_overdue"] = days_overdue > 0
             issue["days_overdue"] = max(days_overdue, 0)

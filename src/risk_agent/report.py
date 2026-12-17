@@ -29,23 +29,66 @@ RISK_EMOJI = {
     "High": "🔴",
     "Medium": "🟡",
     "Low": "🟢",
+    "Unassessed": "⚪",
 }
+
+DEADLINE_STATUS_EMOJI = {
+    "valid": "✅",
+    "missing": "❓",
+    "invalid": "⚠️",
+    "ambiguous": "🔀",
+}
+
+
+def _deadline_line(issue: dict) -> str:
+    """Render the Due line with deadline quality information."""
+    status = issue.get("deadline_status", "missing")
+    due_date = issue.get("due_date")
+
+    # If a due_date is present but deadline_status wasn't set (older format),
+    # treat it as valid for display purposes.
+    if due_date:
+        return f"- **Due:** {due_date} {DEADLINE_STATUS_EMOJI['valid']}"
+    if status == "missing":
+        return f"- **Due:** no due date {DEADLINE_STATUS_EMOJI['missing']}"
+    if status == "invalid":
+        dates = ", ".join(issue.get("deadline_dates", [])) or "none"
+        return (
+            f"- **Due:** invalid date {DEADLINE_STATUS_EMOJI['invalid']} "
+            f"(candidates: {dates})"
+        )
+    if status == "ambiguous":
+        dates = ", ".join(issue.get("deadline_dates", []))
+        return (
+            f"- **Due:** ambiguous {DEADLINE_STATUS_EMOJI['ambiguous']} "
+            f"(candidates: {dates})"
+        )
+    return f"- **Due:** no due date {DEADLINE_STATUS_EMOJI['missing']}"
 
 
 def generate_report(issues: list[dict], repo: str, trajectory: dict | None = None) -> str:
     high = [i for i in issues if i["risk_level"] == "High"]
     medium = [i for i in issues if i["risk_level"] == "Medium"]
     low = [i for i in issues if i["risk_level"] == "Low"]
+    unassessed = [i for i in issues if i["risk_level"] == "Unassessed"]
 
     lines = []
     lines.append(f"# Project Risk Report — {repo}")
     lines.append(f"**Date:** {date.today().isoformat()}\n")
     summary = summarize_project_risk(issues)
-    lines.append(f"🔴 {len(high)} High Risk &nbsp;&nbsp; 🟡 {len(medium)} Medium Risk &nbsp;&nbsp; 🟢 {len(low)} On Track\n")
+    lines.append(
+        f"🔴 {len(high)} High Risk &nbsp;&nbsp; 🟡 {len(medium)} Medium Risk "
+        f"&nbsp;&nbsp; 🟢 {len(low)} On Track &nbsp;&nbsp; ⚪ {len(unassessed)} Unassessed\n"
+    )
     lines.append("## Project Health\n")
     lines.append(f"- **Posture:** {summary['posture']}")
     lines.append(f"- **Risk-bearing issues:** {summary['risk_count']} of {summary['total_issues']}")
     lines.append(f"- **Downstream issues exposed by risk:** {summary['affected_issue_count']}")
+    if summary.get("unassessed_count", 0) > 0:
+        lines.append(
+            f"- **Unassessed issues:** {summary['unassessed_count']} "
+            "(insufficient evidence for classification)"
+        )
     if summary["bottleneck_issue"] is not None:
         lines.append(
             f"- **Primary bottleneck:** #{summary['bottleneck_issue']} — "
@@ -73,8 +116,7 @@ def generate_report(issues: list[dict], repo: str, trajectory: dict | None = Non
         lines.append(f"## {RISK_EMOJI[group[0]['risk_level']]} {label}\n")
         for issue in group:
             lines.append(f"### #{issue['number']} — {issue['title']}")
-            due_str = issue["due_date"] or "no due date"
-            lines.append(f"- **Due:** {due_str}")
+            lines.append(_deadline_line(issue))
             lines.append(f"- **Downstream impact:** {issue.get('downstream_count', 0)} issue(s)")
             if issue.get("critical_chain_length", 1) > 1:
                 lines.append(f"- **Dependency chain depth:** {issue['critical_chain_length']} level(s)")
@@ -90,5 +132,19 @@ def generate_report(issues: list[dict], repo: str, trajectory: dict | None = Non
         lines.append(f"{len(low)} issue(s) currently show no significant delivery risk:\n")
         for issue in low:
             lines.append(f"- #{issue['number']} {issue['title']}")
+            lines.append(_deadline_line(issue))
+        lines.append("\n")
+
+    if unassessed:
+        lines.append(f"## ⚪ UNASSESSED\n")
+        lines.append(
+            f"{len(unassessed)} issue(s) have insufficient evidence for a risk classification.\n"
+        )
+        for issue in unassessed:
+            lines.append(f"- #{issue['number']} {issue['title']}")
+            lines.append(_deadline_line(issue))
+            lines.append(f"- **Why:** {issue.get('risk_reason', 'No evidence available.')}")
+            lines.append(f"- **Action:** {issue.get('recommended_action', 'Gather more information.')}\n")
+        lines.append("\n")
 
     return "\n".join(lines)

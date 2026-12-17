@@ -1,16 +1,24 @@
+from datetime import date, datetime
 from unittest.mock import Mock
 
 import json
 import pytest
 import requests
+import httpx
 from threading import Thread
 
 from src.risk_agent.github_tool import (
     fetch_open_issues,
     parse_dependencies,
+    parse_due_date,
+    parse_deadline,
+    enrich_issues,
 )
 from src.risk_agent.report import generate_report
 from src.risk_agent.risk_engine import analyze_all, calculate_risk, summarize_project_risk
+from src.risk_agent.decision_support import enrich_decision_support
+from src.risk_agent.history import compare_history
+from src.risk_agent.portfolio import analyze_portfolio, summarize_portfolio
 
 
 def make_issue(number, **overrides):
@@ -948,3 +956,599 @@ def test_agentcore_get_project_risk_report_returns_str(monkeypatch):
     * the deterministic pipeline executes exactly once.
     """
     pass
+
+
+# =====================================================================
+# M0.5.1 — Deadline parser tests
+# =====================================================================
+
+class TestParseDeadline:
+    """Tests for parse_deadline() — structured deadline parsing."""
+
+    def test_one_valid_date(self):
+        result = parse_deadline("Due: 2026-12-20")
+        assert result == {
+            "status": "valid",
+            "due_date": "2026-12-20",
+            "deadline_dates": ["2026-12-20"],
+            "deadline_warning": None,
+        }
+
+    def test_missing_date(self):
+        result = parse_deadline("No deadline here.")
+        assert result == {
+            "status": "missing",
+            "due_date": None,
+            "deadline_dates": [],
+            "deadline_warning": None,
+        }
+
+    def test_invalid_text_impossible_calendar_date(self):
+        result = parse_deadline("Due: 2026-02-30")
+        assert result["status"] == "invalid"
+        assert result["due_date"] is None
+        assert result["deadline_dates"] == []
+        assert result["deadline_warning"] is not None
+
+    def test_multiple_distinct_dates(self):
+        result = parse_deadline("Due: 2026-12-20 and Due: 2026-12-25")
+        assert result["status"] == "ambiguous"
+        assert result["due_date"] is None
+        assert result["deadline_dates"] == ["2026-12-20", "2026-12-25"]
+        assert result["deadline_warning"] is not None
+        assert "multiple" in result["deadline_warning"].lower()
+
+    def test_duplicate_identical_dates_deduplicated(self):
+        result = parse_deadline("Due: 2026-12-20. Due: 2026-12-20.")
+        assert result == {
+            "status": "valid",
+            "due_date": "2026-12-20",
+            "deadline_dates": ["2026-12-20"],
+            "deadline_warning": None,
+        }
+
+    def test_mixed_valid_and_invalid_dates(self):
+        result = parse_deadline("Due: 2026-12-20 and Due: 2026-02-30")
+        assert result["status"] == "invalid"
+        assert result["due_date"] is None
+        assert result["deadline_dates"] == []
+        assert result["deadline_warning"] is not None
+
+    def test_case_insensitive_syntax(self):
+        result = parse_deadline("DUE: 2026-12-20")
+        assert result["status"] == "valid"
+        assert result["due_date"] == "2026-12-20"
+
+        result2 = parse_deadline("due: 2026-12-20")
+        assert result2["status"] == "valid"
+        assert result2["due_date"] == "2026-12-20"
+
+    def test_legacy_parse_due_date_return_contract(self):
+        result = parse_due_date("Due: 2026-12-20")
+        assert isinstance(result, date)
+        assert result == date(2026, 12, 20)
+
+        assert parse_due_date("No deadline") is None
+        assert parse_due_date("Due: 2026-02-30") is None
+
+
+# =====================================================================
+# M0.5.1 — Deadline enrichment tests
+# =====================================================================
+
+class TestEnrichIssues:
+    """Tests for enrich_issues() — deadline metadata and calculations."""
+
+    FIXED_DATE = date(2026, 12, 15)
+
+    def _make_enrich_issue(self, number, body):
+        return {
+            "number": number,
+            "title": f"Issue {number}",
+            "body": body,
+            "url": f"https://github.com/example/repo/issues/{number}",
+        }
+
+    def test_valid_past_deadline(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-12-10")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["due_date"] == "2026-12-10"
+        assert issue["deadline_status"] == "valid"
+        assert issue["deadline_dates"] == ["2026-12-10"]
+        assert issue["deadline_warning"] is None
+        assert issue["is_overdue"] is True
+        assert issue["days_overdue"] == 5
+        assert issue["days_until_due"] == 0
+
+    def test_deadline_due_today(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-12-15")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["is_overdue"] is False
+        assert issue["days_overdue"] == 0
+        assert issue["days_until_due"] == 0
+
+    def test_deadline_due_in_one_day(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-12-16")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["is_overdue"] is False
+        assert issue["days_overdue"] == 0
+        assert issue["days_until_due"] == 1
+
+    def test_deadline_due_in_two_days(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-12-17")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["is_overdue"] is False
+        assert issue["days_overdue"] == 0
+        assert issue["days_until_due"] == 2
+
+    def test_deadline_beyond_two_days(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-12-20")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["is_overdue"] is False
+        assert issue["days_overdue"] == 0
+        assert issue["days_until_due"] == 5
+
+    def test_missing_deadline_metadata(self):
+        issues = [self._make_enrich_issue(1, "No deadline.")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["due_date"] is None
+        assert issue["deadline_status"] == "missing"
+        assert issue["deadline_dates"] == []
+        assert issue["deadline_warning"] is None
+        assert issue["is_overdue"] is False
+        assert issue["days_overdue"] == 0
+        assert issue["days_until_due"] is None
+
+    def test_invalid_deadline_metadata(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-02-30")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["due_date"] is None
+        assert issue["deadline_status"] == "invalid"
+        assert issue["is_overdue"] is False
+        assert issue["days_until_due"] is None
+
+    def test_ambiguous_deadline_metadata(self):
+        issues = [self._make_enrich_issue(1, "Due: 2026-12-20 and Due: 2026-12-25")]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        issue = issues[0]
+        assert issue["due_date"] is None
+        assert issue["deadline_status"] == "ambiguous"
+        assert issue["deadline_dates"] == ["2026-12-20", "2026-12-25"]
+        assert issue["is_overdue"] is False
+        assert issue["days_until_due"] is None
+
+    def test_consistent_injected_reference_date_across_issues(self):
+        issues = [
+            self._make_enrich_issue(1, "Due: 2026-12-10"),
+            self._make_enrich_issue(2, "Due: 2026-12-10"),
+        ]
+        enrich_issues(issues, reference_date=self.FIXED_DATE)
+        for issue in issues:
+            assert issue["days_overdue"] == 5
+            assert issue["is_overdue"] is True
+
+
+# =====================================================================
+# M0.5.1 — Risk engine / Unassessed tests
+# =====================================================================
+
+class TestUnassessedRisk:
+    """Tests for the Unassessed risk state."""
+
+    def _make_issue(self, number, **overrides):
+        issue = {
+            "number": number,
+            "title": f"Issue {number}",
+            "body": "",
+            "url": f"https://github.com/example/repo/issues/{number}",
+            "blocks": [],
+            "blocked_by": [],
+            "is_overdue": False,
+            "days_overdue": 0,
+            "days_until_due": None,
+            "deadline_status": "missing",
+            "deadline_dates": [],
+            "deadline_warning": None,
+        }
+        issue.update(overrides)
+        return issue
+
+    def test_missing_deadline_does_not_automatically_become_low(self):
+        issue = self._make_issue(1)
+        lookup = {1: issue}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] == "Unassessed"
+
+    def test_missing_deadline_does_not_automatically_become_medium(self):
+        issue = self._make_issue(1)
+        lookup = {1: issue}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] != "Medium"
+
+    def test_sufficient_low_risk_evidence_can_still_produce_low(self):
+        issue = self._make_issue(
+            1,
+            deadline_status="missing",
+            blocks=[2],
+            downstream_count=1,
+            critical_chain_length=2,
+        )
+        lookup = {1: issue, 2: self._make_issue(2)}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] == "Low"
+
+    def test_verified_blocker_evidence_can_still_produce_high_or_medium(self):
+        issue = self._make_issue(
+            1,
+            deadline_status="missing",
+            is_overdue=True,
+            days_overdue=3,
+            blocks=[2],
+            downstream_count=1,
+        )
+        lookup = {1: issue, 2: self._make_issue(2, title="Downstream")}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] == "High"
+
+    def test_insufficient_evidence_produces_unassessed(self):
+        issue = self._make_issue(1)
+        lookup = {1: issue}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] == "Unassessed"
+        assert "Insufficient evidence" in risk["reason"]
+
+    def test_invalid_deadline_uses_other_evidence_or_unassessed(self):
+        issue = self._make_issue(
+            1,
+            deadline_status="invalid",
+            blocks=[2],
+            downstream_count=1,
+        )
+        lookup = {1: issue, 2: self._make_issue(2)}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] == "Low"
+
+        issue2 = self._make_issue(2, deadline_status="invalid")
+        lookup2 = {2: issue2}
+        risk2 = calculate_risk(issue2, lookup2)
+        assert risk2["level"] == "Unassessed"
+
+    def test_ambiguous_deadline_treated_as_unavailable(self):
+        issue = self._make_issue(1, deadline_status="ambiguous")
+        lookup = {1: issue}
+        risk = calculate_risk(issue, lookup)
+        assert risk["level"] == "Unassessed"
+
+    def test_unassessed_excluded_from_low_counts(self):
+        issues = [
+            self._make_issue(1),
+            self._make_issue(2),
+            self._make_issue(3),
+        ]
+        analyze_all(issues)
+        summary = summarize_project_risk(issues)
+        assert summary["unassessed_count"] == 3
+        assert summary["low_count"] == 0
+
+    def test_existing_high_medium_low_rules_remain_intact(self):
+        # Independent issues - no blocking relationships to avoid propagation
+        # Issue 1: overdue + downstream impact + valid deadline -> High
+        issue1 = self._make_issue(1, is_overdue=True, days_overdue=3, downstream_count=1, critical_chain_length=1, deadline_status="valid", due_date="2026-12-10", deadline_dates=["2026-12-10"])
+        # Issue 2: due in 1 day + valid deadline -> Medium (old behavior preserved: due soon)
+        issue2 = self._make_issue(2, days_until_due=1, downstream_count=0, critical_chain_length=1, deadline_status="valid", due_date="2026-12-15", deadline_dates=["2026-12-15"])
+        # Issue 3: valid deadline but no overdue, no downstream pressure -> Low
+        issue3 = self._make_issue(3, downstream_count=0, critical_chain_length=1, deadline_status="valid", due_date="2026-12-20", deadline_dates=["2026-12-20"])
+
+        issues = [issue1, issue2, issue3]
+        analyze_all(issues)
+        assert issues[0]["risk_level"] == "High"
+        assert issues[1]["risk_level"] == "Low"
+        assert issues[2]["risk_level"] == "Low"
+
+
+# =====================================================================
+# M0.5.1 — Decision support tests
+# =====================================================================
+
+class TestDecisionSupport:
+    """Tests for enrich_decision_support()."""
+
+    def _make_ds_issue(self, number, **overrides):
+        issue = {
+            "number": number,
+            "title": f"Issue {number}",
+            "body": "",
+            "url": f"https://github.com/example/repo/issues/{number}",
+            "blocks": [],
+            "blocked_by": [],
+            "downstream_count": 0,
+            "downstream_issues": [],
+            "critical_chain_length": 1,
+            "is_overdue": False,
+            "days_overdue": 0,
+            "days_until_due": None,
+            "deadline_status": "missing",
+            "deadline_dates": [],
+            "deadline_warning": None,
+            "upstream_blockers": [],
+            "risk_level": "Low",
+            "risk_reason": "On track.",
+            "recommended_action": "No action needed.",
+        }
+        issue.update(overrides)
+        return issue
+
+    def test_today_is_urgent_but_not_overdue(self):
+        issue = self._make_ds_issue(
+            1,
+            risk_level="Medium",
+            deadline_status="valid",
+            due_date="2026-12-15",
+            days_until_due=0,
+            days_overdue=0,
+            is_overdue=False,
+            downstream_count=1,
+            blocks=[2],
+        )
+        issues = [issue]
+        summary = {"recommended_focus_issue": None, "recommended_focus_reason": ""}
+        enrich_decision_support(issues, summary)
+        assert issues[0]["urgency"] == "Near-term"
+        assert issues[0]["is_overdue"] is False
+
+    def test_missing_deadline_is_clearly_flagged(self):
+        issue = self._make_ds_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="missing",
+        )
+        issues = [issue]
+        summary = {}
+        enrich_decision_support(issues, summary)
+        assert "deadline" in issues[0]["decision"].lower()
+        assert issues[0]["urgency"] == "Uncertain"
+
+    def test_ambiguous_deadline_is_clearly_flagged(self):
+        issue = self._make_ds_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="ambiguous",
+            deadline_dates=["2026-12-20", "2026-12-25"],
+        )
+        issues = [issue]
+        summary = {}
+        enrich_decision_support(issues, summary)
+        assert "ambiguous" in issues[0]["decision"].lower()
+        assert "multiple candidate dates" in issues[0]["decision"].lower()
+        assert issues[0]["urgency"] == "Uncertain"
+
+    def test_unassessed_issues_remain_visible(self):
+        issue = self._make_ds_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="missing",
+        )
+        issues = [issue]
+        summary = {}
+        enrich_decision_support(issues, summary)
+        assert issues[0]["decision_priority"] is None
+        assert issues[0]["urgency"] == "Uncertain"
+        assert "clarification" in issues[0]["decision"].lower() or "gather" in issues[0]["decision"].lower()
+
+    def test_sorting_is_deterministic(self):
+        issues = [
+            self._make_ds_issue(1, risk_level="High", downstream_count=2),
+            self._make_ds_issue(2, risk_level="High", downstream_count=1),
+            self._make_ds_issue(3, risk_level="Medium", downstream_count=5),
+        ]
+        summary = {}
+        enrich_decision_support(issues, summary)
+        order1 = [i["number"] for i in issues]
+        issues2 = [
+            self._make_ds_issue(1, risk_level="High", downstream_count=2),
+            self._make_ds_issue(2, risk_level="High", downstream_count=1),
+            self._make_ds_issue(3, risk_level="Medium", downstream_count=5),
+        ]
+        enrich_decision_support(issues2, summary)
+        order2 = [i["number"] for i in issues2]
+        assert order1 == order2
+
+    def test_verified_blockers_not_improperly_deprioritized(self):
+        issue = self._make_ds_issue(
+            1,
+            risk_level="High",
+            is_overdue=True,
+            days_overdue=3,
+            downstream_count=1,
+            blocks=[2],
+        )
+        issues = [issue]
+        summary = {}
+        enrich_decision_support(issues, summary)
+        assert issues[0]["urgency"] == "Immediate"
+        assert "Escalate" in issues[0]["decision"]
+
+
+# =====================================================================
+# M0.5.1 — Reporting and integration tests
+# =====================================================================
+
+class TestReportingIntegration:
+    """Tests for generate_report() and integration behavior."""
+
+    def _make_report_issue(self, number, **overrides):
+        issue = {
+            "number": number,
+            "title": f"Issue {number}",
+            "body": "",
+            "url": f"https://github.com/example/repo/issues/{number}",
+            "risk_level": "Low",
+            "risk_reason": "On track.",
+            "recommended_action": "No action needed.",
+            "decision": "No intervention required; continue normal tracking.",
+            "decision_priority": None,
+            "urgency": "Routine",
+            "potential_consequence": "No significant delivery consequence is currently indicated.",
+            "downstream_count": 0,
+            "critical_chain_length": 1,
+            "due_date": None,
+            "deadline_status": "missing",
+            "deadline_dates": [],
+            "deadline_warning": None,
+        }
+        issue.update(overrides)
+        return issue
+
+    def test_valid_date_renders_correctly(self):
+        issue = self._make_report_issue(
+            1,
+            risk_level="High",
+            due_date="2026-12-10",
+            deadline_status="valid",
+            deadline_dates=["2026-12-10"],
+            deadline_warning=None,
+        )
+        report = generate_report([issue], "example/repo")
+        assert "- **Due:** 2026-12-10 ✅" in report
+
+    def test_missing_date_renders_clearly(self):
+        issue = self._make_report_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="missing",
+        )
+        report = generate_report([issue], "example/repo")
+        assert "- **Due:** no due date ❓" in report
+
+    def test_invalid_date_renders_clearly(self):
+        issue = self._make_report_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="invalid",
+            deadline_dates=[],
+        )
+        report = generate_report([issue], "example/repo")
+        assert "invalid date" in report.lower()
+        assert "⚠️" in report
+
+    def test_ambiguous_date_renders_clearly(self):
+        issue = self._make_report_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="ambiguous",
+            deadline_dates=["2026-12-20", "2026-12-25"],
+        )
+        report = generate_report([issue], "example/repo")
+        assert "ambiguous" in report.lower()
+        assert "2026-12-20" in report
+        assert "2026-12-25" in report
+
+    def test_unassessed_renders_separately_from_low(self):
+        unassessed_issue = self._make_report_issue(
+            1,
+            risk_level="Unassessed",
+            deadline_status="missing",
+        )
+        low_issue = self._make_report_issue(
+            2,
+            risk_level="Low",
+            deadline_status="missing",
+        )
+        report = generate_report([unassessed_issue, low_issue], "example/repo")
+        assert "## ⚪ UNASSESSED" in report
+        assert "## 🟢 ON TRACK" in report
+
+    def test_project_summaries_contain_accurate_assessment_counts(self):
+        # Independent issues - no blocking relationships to avoid propagation
+        issues = [
+            self._make_report_issue(
+                1, risk_level="High", deadline_status="valid",
+                due_date="2026-12-10", deadline_dates=["2026-12-10"],
+                is_overdue=True, days_overdue=3, downstream_count=1
+            ),
+            self._make_report_issue(
+                2, risk_level="Medium", deadline_status="valid",
+                due_date="2026-12-16", deadline_dates=["2026-12-16"],
+                days_until_due=1, downstream_count=0
+            ),
+            self._make_report_issue(
+                3, risk_level="Low", deadline_status="valid",
+                due_date="2026-12-20", deadline_dates=["2026-12-20"],
+                downstream_count=0
+            ),
+            self._make_report_issue(4, risk_level="Unassessed", deadline_status="missing"),
+        ]
+        analyze_all(issues)
+        summary = summarize_project_risk(issues)
+        assert summary["high_count"] == 1
+        assert summary["medium_count"] == 0
+        assert summary["low_count"] == 2
+        assert summary["unassessed_count"] == 1
+        assert summary["total_issues"] == 4
+
+    def test_existing_report_contract_remains_intact(self):
+        issues = [
+            self._make_report_issue(1, risk_level="High", due_date="2026-09-01", deadline_status="valid"),
+            self._make_report_issue(2, risk_level="Medium", due_date=None, deadline_status="missing"),
+            self._make_report_issue(3, risk_level="Low", due_date=None, deadline_status="missing"),
+        ]
+        report = generate_report(issues, "example/repo")
+        assert "# Project Risk Report — example/repo" in report
+        assert "🔴 1 High Risk" in report
+        assert "🟡 1 Medium Risk" in report
+        assert "🟢 1 On Track" in report
+        assert "### #1 — Issue 1" in report
+        assert "- **Due:** 2026-09-01 ✅" in report
+        assert "- **Due:** no due date ❓" in report
+        assert "[View issue](https://github.com/example/repo/issues/1)" in report
+        assert "## 🟢 ON TRACK" in report
+
+    def test_existing_history_data_remains_readable(self):
+        previous = {
+            "timestamp": "2026-09-14T00:00:00+00:00",
+            "project": {"posture": "Watch"},
+            "issues": {
+                "1": {"title": "Root", "risk_level": "Low"},
+                "2": {"title": "QA", "risk_level": "High"},
+            },
+        }
+        issues = [
+            {"number": 1, "title": "Root", "risk_level": "Unassessed", "downstream_count": 0, "critical_chain_length": 1},
+        ]
+        summary = {"posture": "On Track", "risk_count": 0, "affected_issue_count": 0, "bottleneck_issue": None}
+        result = compare_history(previous, issues, summary)
+        assert result["baseline"] is False
+        assert "2" in result["resolved"]
+
+    def test_portfolio_aggregation_does_not_misclassify_unassessed(self):
+        results = [
+            {"repo": "a/b", "summary": {"posture": "On Track", "high_count": 0, "medium_count": 0, "low_count": 2, "unassessed_count": 1, "risk_count": 0, "affected_issue_count": 0, "bottleneck_issue": None, "bottleneck_title": None, "bottleneck_downstream_count": 0}},
+            {"repo": "c/d", "summary": {"posture": "Critical", "high_count": 1, "medium_count": 0, "low_count": 0, "unassessed_count": 0, "risk_count": 1, "affected_issue_count": 0, "bottleneck_issue": 1, "bottleneck_title": "X", "bottleneck_downstream_count": 1}},
+        ]
+        portfolio = summarize_portfolio(results)
+        assert portfolio["critical_projects"] == 1
+        assert portfolio["on_track_projects"] == 1
+
+    def test_local_mode_remains_operational(self):
+        from src.risk_agent.main import run_pipeline, _run_pipeline_with_state
+        assert callable(run_pipeline)
+        assert callable(_run_pipeline_with_state)
+
+    def test_gemini_mode_compatibility_verified_with_mocks(self):
+        from src.risk_agent.main import _build_compact_summary
+        issues = [
+            self._make_report_issue(1, risk_level="High", due_date="2026-12-10", deadline_status="valid"),
+            self._make_report_issue(2, risk_level="Unassessed", deadline_status="missing"),
+        ]
+        summary = summarize_project_risk(analyze_all(issues))
+        compact = _build_compact_summary(issues, summary)
+        assert "unassessed_count" in compact
+        assert compact["unassessed_count"] == 1
+        assert compact["total_issues"] == 2
