@@ -12,8 +12,11 @@ def enrich_decision_support(issues: list[dict], project_summary: dict) -> list[d
     risky = [i for i in issues if i.get("risk_level") in {"High", "Medium"}]
 
     def priority_key(issue: dict) -> tuple:
+        level = issue.get("risk_level", "Low")
+        # Unassessed sorts last (lowest priority for decision focus)
+        rank = _risk_rank(level) if level != "Unassessed" else -2
         return (
-            _risk_rank(issue.get("risk_level", "Low")),
+            rank,
             1 if issue.get("is_overdue") else 0,
             issue.get("downstream_count", 0),
             issue.get("critical_chain_length", 0),
@@ -26,6 +29,7 @@ def enrich_decision_support(issues: list[dict], project_summary: dict) -> list[d
 
     for issue in issues:
         level = issue.get("risk_level", "Low")
+        deadline_status = issue.get("deadline_status", "missing")
         downstream = issue.get("downstream_count", 0)
         chain = issue.get("critical_chain_length", 1)
         overdue = issue.get("is_overdue", False)
@@ -43,22 +47,46 @@ def enrich_decision_support(issues: list[dict], project_summary: dict) -> list[d
                 f"A delay could cascade into {downstream} downstream issue(s)"
                 if downstream else "Further delay could turn this into a higher-severity risk"
             )
+        elif level == "Unassessed":
+            urgency = "Uncertain"
+            consequence = "Insufficient evidence to determine delivery risk; clarification needed."
         else:
             urgency = "Routine"
             consequence = "No significant delivery consequence is currently indicated."
 
+        # Deadline-quality-aware decision logic.
+        # Overdue check comes first: an overdue issue is always urgent
+        # regardless of deadline quality.
         if overdue:
             decision = "Escalate and establish a recovery plan."
+        elif deadline_status == "ambiguous":
+            decision = (
+                f"Clarify the ambiguous deadline: multiple candidate dates found "
+                f"({', '.join(issue.get('deadline_dates', []))}); "
+                "cannot determine urgency without a single valid due date."
+            )
+        elif deadline_status == "invalid":
+            decision = (
+                "Clarify the invalid deadline: the due date could not be parsed as a "
+                "valid calendar date; cannot determine urgency without correction."
+            )
+        elif deadline_status == "missing":
+            decision = (
+                "Clarify the missing deadline: no due date was found; "
+                "gather more information to assess deadline-driven urgency."
+            )
         elif upstream_blockers and level == "High":
             blocker_text = ", ".join(f"#{n}" for n in upstream_blockers[:3])
             decision = (
-                f"Intervene on the upstream blocker {blocker_text}; this issue is exposed by"
-                " dependency risk and should be resolved through that upstream intervention point."
+                f"Intervene on the upstream blocker {blocker_text}; this issue is exposed by "
+                "dependency risk and should be resolved through that upstream intervention point."
             )
         elif downstream >= 2:
             decision = "Protect the dependency chain and confirm the completion plan."
         elif level == "Medium":
             decision = "Confirm ownership and the next milestone before the risk increases."
+        elif level == "Unassessed":
+            decision = "Gather deadline and dependency information to enable risk assessment."
         else:
             decision = "No intervention required; continue normal tracking."
 

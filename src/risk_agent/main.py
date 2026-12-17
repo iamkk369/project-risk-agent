@@ -109,6 +109,7 @@ def _build_compact_summary(issues: list[dict], project_summary: dict) -> dict:
     high_count = project_summary.get("high_count", 0)
     medium_count = project_summary.get("medium_count", 0)
     low_count = project_summary.get("low_count", 0)
+    unassessed_count = project_summary.get("unassessed_count", 0)
     posture = project_summary.get("posture", "On Track")
     risk_count = project_summary.get("risk_count", 0)
     affected_issue_count = project_summary.get("affected_issue_count", 0)
@@ -131,6 +132,7 @@ def _build_compact_summary(issues: list[dict], project_summary: dict) -> dict:
         "high_count": high_count,
         "medium_count": medium_count,
         "low_count": low_count,
+        "unassessed_count": unassessed_count,
         "posture": posture,
         "risk_count": risk_count,
         "affected_issue_count": affected_issue_count,

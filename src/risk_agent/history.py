@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 
-RISK_RANK = {"Low": 0, "Medium": 1, "High": 2}
+RISK_RANK = {"Low": 0, "Medium": 1, "High": 2, "Unassessed": -1}
 
 # Shared lock protecting history read-modify-write transactions. Using a
 # reentrant lock so that callers (e.g. run_pipeline) can safely invoke

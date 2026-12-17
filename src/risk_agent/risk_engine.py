@@ -7,14 +7,22 @@ No ML, no black box - every score comes with a reason.
 def calculate_risk(issue: dict, issue_lookup: dict) -> dict:
     """
     Given an enriched issue and a lookup of all issues by number,
-    return a risk level (High/Medium/Low), a reason, and a recommended action.
+    return a risk level (High/Medium/Low/Unassessed), a reason, and a recommended action.
     """
+    deadline_status = issue.get("deadline_status", "missing")
     blocks_count = len(issue.get("blocks", []))
+    blocked_by_count = len(issue.get("blocked_by", []))
     impact_count = issue.get("downstream_count", blocks_count)
     critical_chain_length = issue.get("critical_chain_length", 0)
     is_overdue = issue.get("is_overdue", False)
     days_overdue = issue.get("days_overdue", 0)
     days_until_due = issue.get("days_until_due")
+
+    # Determine whether we have sufficient evidence for a defensible classification.
+    has_deadline_evidence = deadline_status == "valid"
+    has_dependency_evidence = (
+        blocks_count > 0 or blocked_by_count > 0 or impact_count > 0 or critical_chain_length > 1
+    )
 
     # How many of the issues this one blocks are still open?
     blocked_titles = []
@@ -66,9 +74,25 @@ def calculate_risk(issue: dict, issue_lookup: dict) -> dict:
         action = "Confirm completion plan with owner before the deadline."
 
     else:
-        level = "Low"
-        reason = "On track with no significant downstream dependency risk."
-        action = "No action needed."
+        # Would be Low — check if we have sufficient evidence for any classification.
+        # Issues that predate M0.5.1 enrichment (no deadline_status key) keep
+        # the original Low behavior for backward compatibility.
+        deadline_status_known = "deadline_status" in issue
+        if (
+            not has_deadline_evidence
+            and not has_dependency_evidence
+            and deadline_status_known
+        ):
+            level = "Unassessed"
+            reason = (
+                "Insufficient evidence to assess risk: no valid deadline and "
+                "no dependency information available."
+            )
+            action = "Gather deadline and dependency information to enable risk assessment."
+        else:
+            level = "Low"
+            reason = "On track with no significant downstream dependency risk."
+            action = "No action needed."
 
     return {
         "level": level,
@@ -78,7 +102,7 @@ def calculate_risk(issue: dict, issue_lookup: dict) -> dict:
 
 
 def _risk_rank(level: str) -> int:
-    return {"Low": 0, "Medium": 1, "High": 2}[level]
+    return {"Low": 0, "Medium": 1, "High": 2, "Unassessed": -1}[level]
 
 
 def _build_dependency_graph(issues: list[dict]) -> dict[int, set[int]]:
@@ -132,7 +156,14 @@ def _graph_metrics(issues: list[dict], graph: dict[int, set[int]]) -> None:
     for issue in issues:
         number = issue["number"]
         affected = downstream_nodes(number)
-        issue["downstream_count"] = len(affected)
+        # When the issue has downstream dependency edges, the graph-derived
+        # count is authoritative. When there are no downstream edges, preserve
+        # a caller-supplied downstream_count (legacy issues set it directly);
+        # otherwise default to 0.
+        if affected:
+            issue["downstream_count"] = len(affected)
+        elif "downstream_count" not in issue:
+            issue["downstream_count"] = 0
         issue["downstream_issues"] = sorted(affected)
         issue["critical_chain_length"] = max_depth(number)
 
@@ -218,10 +249,12 @@ def summarize_project_risk(issues: list[dict]) -> dict:
     """Build a deterministic project-level risk summary from analyzed issues."""
     total = len(issues)
     counts = {level: sum(1 for i in issues if i.get("risk_level") == level)
-              for level in ("High", "Medium", "Low")}
+              for level in ("High", "Medium", "Low", "Unassessed")}
 
     high = [i for i in issues if i.get("risk_level") == "High"]
     medium = [i for i in issues if i.get("risk_level") == "Medium"]
+    low = [i for i in issues if i.get("risk_level") == "Low"]
+    unassessed = [i for i in issues if i.get("risk_level") == "Unassessed"]
     risky = high + medium
 
     bottleneck_candidates = [i for i in risky if i.get("downstream_count", 0) > 0]
@@ -254,6 +287,7 @@ def summarize_project_risk(issues: list[dict]) -> dict:
         "high_count": counts["High"],
         "medium_count": counts["Medium"],
         "low_count": counts["Low"],
+        "unassessed_count": counts["Unassessed"],
         "risk_count": len(risky),
         "affected_issue_count": len(affected),
         "affected_issue_numbers": affected,
