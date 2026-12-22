@@ -946,6 +946,53 @@ def test_gemini_pipeline_executes_once_on_exception(monkeypatch, capsys):
     """Across every exception type the deterministic pipeline runs exactly once; no second pipeline execution (and no duplicate GitHub fetch, report generation, or history snapshot) may occur."""
     pass
 
+
+def test_max_issues_from_env_unset(monkeypatch):
+    """M1.1: Unset MAX_ISSUES → None."""
+    monkeypatch.delenv("MAX_ISSUES", raising=False)
+    from src.risk_agent.github_tool import max_issues_from_env
+    assert max_issues_from_env() is None
+
+
+def test_max_issues_from_env_empty_string(monkeypatch):
+    """M1.1: Empty MAX_ISSUES → ValueError."""
+    monkeypatch.setenv("MAX_ISSUES", "")
+    from src.risk_agent.github_tool import max_issues_from_env
+    with pytest.raises(ValueError, match="MAX_ISSUES environment variable must be a positive integer or unset"):
+        max_issues_from_env()
+
+
+def test_max_issues_from_env_positive_integer(monkeypatch):
+    """M1.1: Positive MAX_ISSUES → accepted."""
+    monkeypatch.setenv("MAX_ISSUES", "5")
+    from src.risk_agent.github_tool import max_issues_from_env
+    assert max_issues_from_env() == 5
+
+
+def test_max_issues_from_env_zero(monkeypatch):
+    """M1.1: Zero MAX_ISSUES → ValueError."""
+    monkeypatch.setenv("MAX_ISSUES", "0")
+    from src.risk_agent.github_tool import max_issues_from_env
+    with pytest.raises(ValueError, match="MAX_ISSUES environment variable must be a positive integer"):
+        max_issues_from_env()
+
+
+def test_max_issues_from_env_negative_integer(monkeypatch):
+    """M1.1: Negative MAX_ISSUES → ValueError."""
+    monkeypatch.setenv("MAX_ISSUES", "-3")
+    from src.risk_agent.github_tool import max_issues_from_env
+    with pytest.raises(ValueError, match="MAX_ISSUES environment variable must be a positive integer"):
+        max_issues_from_env()
+
+
+def test_max_issues_from_env_invalid_text(monkeypatch):
+    """M1.1: Invalid text MAX_ISSUES → ValueError."""
+    monkeypatch.setenv("MAX_ISSUES", "abc")
+    from src.risk_agent.github_tool import max_issues_from_env
+    with pytest.raises(ValueError, match="MAX_ISSUES environment variable must be a positive integer or unset"):
+        max_issues_from_env()
+
+
 # AgentCore regression test (NOT marked with gemini)
 def test_agentcore_get_project_risk_report_returns_str(monkeypatch):
     """The AgentCore get_project_risk_report tool returns the Markdown report.
@@ -956,6 +1003,441 @@ def test_agentcore_get_project_risk_report_returns_str(monkeypatch):
     * the deterministic pipeline executes exactly once.
     """
     pass
+
+
+def test_fetch_open_issues_with_limit_unlimited_mode(monkeypatch):
+    """M1.1: Unlimited mode (MAX_ISSUES unset) returns tuple with configured_limit=None."""
+    from src.risk_agent.github_tool import fetch_open_issues_with_limit
+
+    first_page = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": "body",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 101)
+    ]
+    # Second page with Link header indicating more pages
+    second_page = [
+        {
+            "number": 101,
+            "title": "Issue 101",
+            "body": "body",
+            "html_url": "https://github.com/example/repo/issues/101",
+        }
+    ]
+
+    # Link header for page 1 indicating page 2 exists
+    page1_link = '<https://api.github.com/repos/example/repo/issues?page=2&per_page=100>; rel="next"'
+
+    def first_page_response(status_code, payload, text=""):
+        response = api_response(status_code, payload, text)
+        response.headers["Link"] = page1_link
+        return response
+
+    get = Mock(side_effect=[first_page_response(200, first_page), api_response(200, second_page)])
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    issues, metadata = fetch_open_issues_with_limit("example/repo", "token")
+
+    assert isinstance(issues, list)
+    assert isinstance(metadata, dict)
+    assert metadata["configured_limit"] is None
+    assert metadata["partial"] is False
+    assert metadata["returned_count"] == 101
+    assert metadata["has_next_page"] is False  # No Link header on last page
+
+
+def test_fetch_open_issues_with_limit_positive_limit(monkeypatch):
+    """M1.1: Positive limit returns tuple with configured_limit set."""
+    monkeypatch.setenv("MAX_ISSUES", "3")
+    from src.risk_agent.github_tool import fetch_open_issues_with_limit
+
+    first_page = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": "body",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+            "pull_request": {"url": f"https://api.github.com/pulls/{i}"}
+            if i <= 2
+            else None,
+        }
+        for i in range(1, 6)
+    ]
+
+    get = Mock(return_value=api_response(200, first_page))
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    issues, metadata = fetch_open_issues_with_limit("example/repo", "token")
+
+    assert isinstance(issues, list)
+    assert isinstance(metadata, dict)
+    assert metadata["configured_limit"] == 3
+    assert len(issues) == 3
+    assert metadata["pr_excluded"] == 2  # Two PRs excluded (issue 1 and 2)
+
+
+def test_limit_reached_only_prs_remaining(monkeypatch):
+    """M1.1: Limit reached with only PRs remaining → has_unprocessed_items_in_current_page=False."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # First 4 real issues, then 2 PRs. Limit=4 means we stop at issue 4,
+    # and the remaining items are only PRs.
+    raw_issues = []
+    for i in range(1, 7):
+        issue = {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        if i <= 2:
+            issue["pull_request"] = {"url": f"https://api.github.com/pulls/{i}"}
+        raw_issues.append(issue)
+
+    # Mock requests.get to return the raw_issues as a response
+    get = Mock(return_value=api_response(200, raw_issues))
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=4)
+
+    assert len(issues) == 4
+    assert metadata["pr_excluded"] == 2
+    assert metadata["has_unprocessed_items_in_current_page"] is False
+    assert metadata["partial"] is False
+
+
+def test_limit_reached_with_valid_issues_remaining(monkeypatch):
+    """M1.1: Limit reached with valid non-PR issues remaining → True."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # 4 real issues, then 1 real issue and 1 PR. Limit=4 means issue 4 is the limit,
+    # and there's 1 remaining valid issue after it.
+    raw_issues = []
+    for i in range(1, 7):
+        issue = {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        if i == 5:
+            # Issue 5 is NOT a PR - it's a valid non-PR issue remaining
+            pass
+        else:
+            issue.pop("pull_request", None)
+        raw_issues.append(issue)
+
+    issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=4)
+
+    get = Mock(return_value=api_response(200, raw_issues))
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    assert len(issues) == 4
+    assert metadata["pr_excluded"] == 0
+    assert metadata["has_unprocessed_items_in_current_page"] is True
+    assert metadata["partial"] is True
+
+
+def test_limit_reached_exactly_at_page_end(monkeypatch):
+    """M1.1: Limit reached exactly at the last item of a full page."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # Exactly 4 issues, no more. Limit=4 means limit reached exactly at page end.
+    raw_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 5)
+    ]
+
+    issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=4)
+
+    assert len(issues) == 4
+    assert metadata["pr_excluded"] == 0
+    assert metadata["has_unprocessed_items_in_current_page"] is False
+    assert metadata["has_next_page"] is False
+    assert metadata["partial"] is False
+
+
+def test_final_api_page_unprocessed_valid_issues():
+    """M1.1: Final API page with unprocessed valid issues."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # Page has 3 real issues then 1 PR. Limit=3 means limit reached after issue 3,
+    # and issue 4 (a real issue) remains unprocessed in the page.
+    raw_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 3)
+    ] + [
+        {
+            "number": 4,
+            "title": "Issue 4",
+            "body": "body 4",
+            "html_url": "https://github.com/example/repo/issues/4",
+            # No pull_request key - it's a valid issue
+        }
+    ]
+
+    issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=3)
+
+    assert len(issues) == 3
+    assert metadata["pr_excluded"] == 1
+    assert metadata["has_unprocessed_items_in_current_page"] is True
+    assert metadata["partial"] is True
+
+
+def test_final_api_page_only_prs_remaining():
+    """M1.1: Final API page with only PRs remaining after limit."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # 3 real issues, then 2 PRs. Limit=3 means we stop at issue 3,
+    # and the remaining items are only PRs.
+    raw_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 4)
+    ] + [
+        {
+            "number": 5,
+            "title": "PR 1",
+            "body": "PR body",
+            "html_url": "https://github.com/example/repo/pull/5",
+            "pull_request": {"url": "https://api.github.com/pulls/5"},
+        },
+        {
+            "number": 6,
+            "title": "PR 2",
+            "body": "PR body 2",
+            "html_url": "https://github.com/example/repo/pull/6",
+            "pull_request": {"url": "https://api.github.com/pulls/6"},
+        },
+    ]
+
+    issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=3)
+
+    assert len(issues) == 3
+    assert metadata["pr_excluded"] == 2
+    assert metadata["has_unprocessed_items_in_current_page"] is False
+    assert metadata["partial"] is False
+
+
+def test_link_header_from_limit_reached_page():
+    """M1.1: Link header is read from the page where limit is reached, not only page 1."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # Simulate: page 1 has 2 real issues, page 2 has Link header with next page,
+    # but limit is reached on page 2
+    page1_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 3)
+    ]
+
+    page2_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+            # Link header indicates more pages, but limit is reached here
+        }
+        for i in range(3, 5)
+    ]
+
+    # Link header for page 2
+    page2_response_link = (
+        '<https://api.github.com/repos/example/repo/issues?page=3&per_page=100>; rel="next"'
+    )
+
+    get = Mock(
+        side_effect=[
+            api_response(200, page1_issues),
+            api_response(200, page2_issues),
+        page2_response.headers["Link"] = page2_response_link,
+        ]
+    )
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    # Set MAX_ISSUES via monkeypatch fixture instead of patch.dict
+    monkeypatch.setenv("MAX_ISSUES", "3")
+    issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=3)
+
+    # Should have fetched 2 from page 1 + 1 from page 2 = 3 issues
+    # and metadata should reflect has_next_page from page 2 (where limit was reached)
+    assert metadata["has_next_page"] is True  # Page 2 had Link header with next
+    assert metadata["partial"] is True
+
+
+def test_limit_reached_on_later_page():
+    """M1.1: Limit reached on a later page, verifying that page's Link header."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # Page 1: 2 real issues, has next page Link header
+    # Page 2: 2 real issues, limit=3 is reached here, also has next page Link header
+    page1_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 3)
+    ]
+
+    page2_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(3, 5)
+    ]
+
+    page2_link = '<https://api.github.com/repos/example/repo/issues?page=3&per_page=100>; rel="next"'
+
+    get = Mock(
+        side_effect=[
+            api_response(200, page1_issues, headers={"Link": '<http://example.next>; rel="next"'}),  # page 1 Link
+            api_response(200, page2_issues, headers={"Link": page2_link}),  # page 2 Link
+        ]
+    )
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    with patch.dict("os.environ", {"MAX_ISSUES": "3"}, clear=True):
+        issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=3)
+
+    # Should have 3 issues total (2 from page 1 + 1 from page 2)
+    assert len(issues) == 3
+    # has_next_page should be True because page 2 (where limit was reached) has a next page Link
+    assert metadata["has_next_page"] is True
+    # partial should be True because limit reached and has_next_page from that page is True
+    assert metadata["partial"] is True
+
+
+def test_fetch_open_issues_returns_list_contract(monkeypatch):
+    """M1.1: Existing fetch_open_issues() always returns list[dict]."""
+    from src.risk_agent.github_tool import fetch_open_issues
+
+    response = api_response(
+        200,
+        [
+            {
+                "number": 1,
+                "title": "Implement feature",
+                "body": None,
+                "html_url": "https://github.com/example/repo/issues/1",
+            },
+            {
+                "number": 2,
+                "title": "Pull request",
+                "body": "PR body",
+                "html_url": "https://github.com/example/repo/pull/2",
+                "pull_request": {"url": "https://api.github.com/pulls/2"},
+            },
+        ],
+    )
+    get = Mock(return_value=response)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    result = fetch_open_issues("example/repo", "token")
+
+    assert isinstance(result, list)
+    assert len(result) == 1  # Only 1 non-PR issue
+    assert result[0]["number"] == 1
+    assert result[0]["title"] == "Implement feature"
+
+
+def test_fetch_open_issues_with_limit_returns_tuple_contract(monkeypatch):
+    """M1.1: fetch_open_issues_with_limit() consistently returns tuple."""
+    monkeypatch.setenv("MAX_ISSUES", "1")
+    from src.risk_agent.github_tool import fetch_open_issues_with_limit
+
+    first_page = [
+        {
+            "number": 1,
+            "title": "Issue 1",
+            "body": "body",
+            "html_url": "https://github.com/example/repo/issues/1",
+            "pull_request": {"url": "https://api.github.com/pulls/1"},
+        }
+    ]
+
+    get = Mock(return_value=api_response(200, first_page))
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    result = fetch_open_issues_with_limit("example/repo", "token")
+
+    assert isinstance(result, tuple)
+    assert len(result) == 2
+    issues, metadata = result
+    assert isinstance(issues, list)
+    assert isinstance(metadata, dict)
+    assert len(issues) == 0  # The only issue is a PR, so 0 returned
+
+
+def test_pr_exclusion_count_across_pages():
+    """M1.1: PR exclusion count across fetched pages."""
+    from src.risk_agent.github_tool import _fetch_issues_with_limit
+
+    # Page 1: 2 real issues, 1 PR
+    # Page 2: 2 real issues, 1 PR
+    # Limit=10 (enough to fetch both pages)
+    page1_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(1, 4)
+    ]
+    page1_issues[2]["pull_request"] = {"url": "https://api.github.com/pulls/3"}
+
+    page2_issues = [
+        {
+            "number": i,
+            "title": f"Issue {i}",
+            "body": f"body {i}",
+            "html_url": f"https://github.com/example/repo/issues/{i}",
+        }
+        for i in range(4, 7)
+    ]
+    page2_issues[2]["pull_request"] = {"url": "https://api.github.com/pulls/6"}
+
+    get = Mock(
+        side_effect=[
+            api_response(200, page1_issues),
+            api_response(200, page2_issues),
+        ]
+    )
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    with patch.dict("os.environ", {"MAX_ISSUES": "10"}, clear=True):
+        issues, metadata = _fetch_issues_with_limit("example/repo", "token", max_issues=10)
+
+    # 2 PRs excluded across 2 pages
+    assert metadata["pr_excluded"] == 2
+    assert len(issues) == 5  # 5 non-PR issues total
 
 
 # =====================================================================
