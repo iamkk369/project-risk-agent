@@ -1077,6 +1077,11 @@ def test_fetch_open_issues_with_limit_positive_limit(monkeypatch):
     assert metadata["configured_limit"] == 3
     assert len(issues) == 3
     assert metadata["pr_excluded"] == 2  # Two PRs excluded (issue 1 and 2)
+    assert metadata["returned_count"] == 3
+    assert metadata["has_next_page"] is False
+    assert metadata["has_unprocessed_items_in_current_page"] is False
+    assert metadata["limit_reached"] is True
+    assert metadata["partial"] is False
 
 
 def test_limit_reached_only_prs_remaining(monkeypatch):
@@ -1107,6 +1112,10 @@ def test_limit_reached_only_prs_remaining(monkeypatch):
     assert metadata["pr_excluded"] == 2
     assert metadata["has_unprocessed_items_in_current_page"] is False
     assert metadata["partial"] is False
+    assert metadata["returned_count"] == 4
+    assert metadata["configured_limit"] == 4
+    assert metadata["limit_reached"] is True
+    assert metadata["has_next_page"] is False
 
 
 def test_limit_reached_with_valid_issues_remaining(monkeypatch):
@@ -2034,3 +2043,399 @@ class TestReportingIntegration:
         assert "unassessed_count" in compact
         assert compact["unassessed_count"] == 1
         assert compact["total_issues"] == 2
+
+
+# M1.1.4: Bounded-fetch integration into the main pipeline
+
+
+def test_run_pipeline_with_state_uses_bounded_fetch_helper(monkeypatch, tmp_path):
+    """Pipeline calls fetch_open_issues_with_limit, not the legacy fetch_open_issues."""
+    import src.risk_agent.main as main
+
+    sample_issues = [
+        {
+            "number": 1,
+            "title": "Critical bug",
+            "body": "Due: 2026-09-01",
+            "url": "https://github.com/example/repo/issues/1",
+        },
+    ]
+    sample_metadata = {
+        "returned_count": 1,
+        "configured_limit": 5,
+        "pr_excluded": 0,
+        "has_next_page": False,
+        "has_unprocessed_items_in_current_page": False,
+        "page_number": 1,
+        "partial": False,
+        "limit_reached": False,
+    }
+
+    calls = {"bounded": 0, "legacy": 0}
+
+    def fake_bounded(repo, token):
+        calls["bounded"] += 1
+        return list(sample_issues), dict(sample_metadata)
+
+    def fake_legacy(repo, token):
+        calls["legacy"] += 1
+        raise AssertionError("legacy fetch_open_issues must not be called")
+
+    monkeypatch.setattr(main, "_get_runtime_config", lambda repo=None: ("token", "example/repo"))
+    monkeypatch.setattr(main, "fetch_open_issues_with_limit", fake_bounded)
+    monkeypatch.setattr(main, "fetch_open_issues", fake_legacy)
+    monkeypatch.setattr(main, "persist_report_to_s3", lambda report, repo: None)
+    monkeypatch.setattr(main, "save_snapshot", lambda path, snapshot, *args, **kwargs: None)
+    monkeypatch.setenv("RISK_HISTORY_FILE", str(tmp_path / "history.json"))
+
+    report_md, analysis_state = main._run_pipeline_with_state("example/repo")
+
+    assert calls["bounded"] == 1
+    assert calls["legacy"] == 0
+    assert isinstance(report_md, str)
+    assert "fetch_metadata" in analysis_state
+    assert analysis_state["fetch_metadata"] == sample_metadata
+    assert analysis_state["issues"][0]["number"] == 1
+    assert "risk_level" in analysis_state["issues"][0]
+    assert analysis_state["project_summary"]["total_issues"] == 1
+
+
+
+def test_run_pipeline_with_state_preserves_all_metadata_fields(monkeypatch, tmp_path):
+    """All seven metadata fields are preserved in analysis_state."""
+    import src.risk_agent.main as main
+
+    sample_issues = [
+        {
+            "number": 1,
+            "title": "Issue",
+            "body": "",
+            "url": "https://github.com/example/repo/issues/1",
+        },
+    ]
+    sample_metadata = {
+        "returned_count": 1,
+        "configured_limit": 3,
+        "pr_excluded": 2,
+        "has_next_page": True,
+        "has_unprocessed_items_in_current_page": True,
+        "page_number": 1,
+        "partial": True,
+        "limit_reached": True,
+    }
+
+    monkeypatch.setattr(main, "_get_runtime_config", lambda repo=None: ("token", "example/repo"))
+    monkeypatch.setattr(
+        main, "fetch_open_issues_with_limit", lambda repo, token: (list(sample_issues), dict(sample_metadata))
+    )
+    monkeypatch.setattr(main, "persist_report_to_s3", lambda report, repo: None)
+    monkeypatch.setattr(main, "save_snapshot", lambda path, snapshot, *args, **kwargs: None)
+    monkeypatch.setenv("RISK_HISTORY_FILE", str(tmp_path / "history.json"))
+
+    _, analysis_state = main._run_pipeline_with_state("example/repo")
+
+    meta = analysis_state["fetch_metadata"]
+    assert meta["returned_count"] == 1
+    assert meta["configured_limit"] == 3
+    assert meta["pr_excluded"] == 2
+    assert meta["has_next_page"] is True
+    assert meta["has_unprocessed_items_in_current_page"] is True
+    assert meta["partial"] is True
+    assert meta["limit_reached"] is True
+
+
+
+def test_run_pipeline_with_state_unlimited_when_max_issues_unset(monkeypatch, tmp_path):
+    """MAX_ISSUES unset → configured_limit None, partial False (unlimited behaviour)."""
+    import src.risk_agent.main as main
+
+    monkeypatch.delenv("MAX_ISSUES", raising=False)
+    sample_issues = [
+        {
+            "number": 1,
+            "title": "Issue",
+            "body": "",
+            "url": "https://github.com/example/repo/issues/1",
+        },
+    ]
+    sample_metadata = {
+        "returned_count": 1,
+        "configured_limit": None,
+        "pr_excluded": 0,
+        "has_next_page": False,
+        "has_unprocessed_items_in_current_page": False,
+        "page_number": 1,
+        "partial": False,
+        "limit_reached": False,
+    }
+
+    monkeypatch.setattr(main, "_get_runtime_config", lambda repo=None: ("token", "example/repo"))
+    monkeypatch.setattr(
+        main, "fetch_open_issues_with_limit", lambda repo, token: (list(sample_issues), dict(sample_metadata))
+    )
+    monkeypatch.setattr(main, "persist_report_to_s3", lambda report, repo: None)
+    monkeypatch.setattr(main, "save_snapshot", lambda path, snapshot, *args, **kwargs: None)
+    monkeypatch.setenv("RISK_HISTORY_FILE", str(tmp_path / "history.json"))
+
+    _, analysis_state = main._run_pipeline_with_state("example/repo")
+    assert analysis_state["fetch_metadata"]["configured_limit"] is None
+    assert analysis_state["fetch_metadata"]["partial"] is False
+
+
+
+def test_public_pipeline_return_contracts_unchanged(monkeypatch, tmp_path):
+    """run_pipeline returns str; _run_pipeline_with_state returns (str, dict)."""
+    import src.risk_agent.main as main
+
+    sample_issues = [
+        {
+            "number": 1,
+            "title": "Issue",
+            "body": "",
+            "url": "https://github.com/example/repo/issues/1",
+        },
+    ]
+    sample_metadata = {
+        "returned_count": 1,
+        "configured_limit": None,
+        "pr_excluded": 0,
+        "has_next_page": False,
+        "has_unprocessed_items_in_current_page": False,
+        "page_number": 1,
+        "partial": False,
+        "limit_reached": False,
+    }
+
+    monkeypatch.setattr(main, "_get_runtime_config", lambda repo=None: ("token", "example/repo"))
+    monkeypatch.setattr(
+        main, "fetch_open_issues_with_limit", lambda repo, token: (list(sample_issues), dict(sample_metadata))
+    )
+    monkeypatch.setattr(main, "persist_report_to_s3", lambda report, repo: None)
+    monkeypatch.setattr(main, "save_snapshot", lambda path, snapshot, *args, **kwargs: None)
+    monkeypatch.setenv("RISK_HISTORY_FILE", str(tmp_path / "history.json"))
+
+    assert isinstance(main.run_pipeline("example/repo"), str)
+    report_md, state = main._run_pipeline_with_state("example/repo")
+    assert isinstance(report_md, str)
+    assert isinstance(state, dict)
+    assert "fetch_metadata" in state
+
+
+
+# M1.1.4 Task 2b: Portfolio bounded fetch regression tests
+
+
+def test_portfolio_uses_bounded_fetch_per_repo(monkeypatch):
+    """_analyze_project_for_portfolio calls fetch_open_issues_with_limit and preserves metadata."""
+    import src.risk_agent.main as main
+
+    sample_issues = [
+        {
+            "number": 1,
+            "title": "Issue 1",
+            "body": "",
+            "url": "https://github.com/example/repo/issues/1",
+        },
+    ]
+    sample_metadata = {
+        "returned_count": 1,
+        "configured_limit": 5,
+        "pr_excluded": 0,
+        "has_next_page": False,
+        "has_unprocessed_items_in_current_page": False,
+        "page_number": 1,
+        "partial": False,
+        "limit_reached": False,
+    }
+
+    calls = []
+
+    def fake_bounded(repo, token):
+        calls.append(repo)
+        return list(sample_issues), dict(sample_metadata)
+
+    monkeypatch.setattr(main, "_get_github_token", lambda: "token")
+    monkeypatch.setattr(main, "fetch_open_issues_with_limit", fake_bounded)
+
+    result = main._analyze_project_for_portfolio("example/repo")
+
+    assert calls == ["example/repo"]
+    assert "issues" in result
+    assert "fetch_metadata" in result
+    assert result["fetch_metadata"] == sample_metadata
+    assert result["issues"][0]["number"] == 1
+    assert "risk_level" in result["issues"][0]
+    assert "risk_reason" in result["issues"][0]
+
+
+
+def test_portfolio_retains_independent_per_repo_metadata(monkeypatch):
+    """Each repository gets its own independent fetch_metadata."""
+    import src.risk_agent.main as main
+
+    issues_a = [{"number": 1, "title": "A1", "body": "", "url": "https://github.com/a/repo/issues/1"}]
+    metadata_a = {
+        "returned_count": 1,
+        "configured_limit": 3,
+        "pr_excluded": 0,
+        "has_next_page": False,
+        "has_unprocessed_items_in_current_page": False,
+        "page_number": 1,
+        "partial": False,
+        "limit_reached": False,
+    }
+
+    issues_b = [
+        {"number": 1, "title": "B1", "body": "", "url": "https://github.com/b/repo/issues/1"},
+        {"number": 2, "title": "B2", "body": "", "url": "https://github.com/b/repo/issues/2"},
+    ]
+    metadata_b = {
+        "returned_count": 2,
+        "configured_limit": 10,
+        "pr_excluded": 1,
+        "has_next_page": True,
+        "has_unprocessed_items_in_current_page": True,
+        "page_number": 1,
+        "partial": True,
+        "limit_reached": True,
+    }
+
+    def fake_bounded(repo, token):
+        if repo == "repo-a":
+            return list(issues_a), dict(metadata_a)
+        return list(issues_b), dict(metadata_b)
+
+    monkeypatch.setattr(main, "_get_github_token", lambda: "token")
+    monkeypatch.setattr(main, "fetch_open_issues_with_limit", fake_bounded)
+
+    result_a = main._analyze_project_for_portfolio("repo-a")
+    result_b = main._analyze_project_for_portfolio("repo-b")
+
+    assert result_a["fetch_metadata"]["configured_limit"] == 3
+    assert result_a["fetch_metadata"]["partial"] is False
+    assert result_a["fetch_metadata"]["returned_count"] == 1
+
+    assert result_b["fetch_metadata"]["configured_limit"] == 10
+    assert result_b["fetch_metadata"]["partial"] is True
+    assert result_b["fetch_metadata"]["returned_count"] == 2
+    assert result_b["fetch_metadata"]["pr_excluded"] == 1
+
+
+def test_portfolio_unlimited_when_max_issues_unset(monkeypatch):
+    """MAX_ISSUES unset → configured_limit None, partial False for each repo."""
+    import src.risk_agent.main as main
+
+    monkeypatch.delenv("MAX_ISSUES", raising=False)
+
+    sample_issues = [
+        {"number": 1, "title": "Issue 1", "body": "", "url": "https://github.com/example/repo/issues/1"},
+    ]
+    sample_metadata = {
+        "returned_count": 1,
+        "configured_limit": None,
+        "pr_excluded": 0,
+        "has_next_page": False,
+        "has_unprocessed_items_in_current_page": False,
+        "page_number": 1,
+        "partial": False,
+        "limit_reached": False,
+    }
+
+    monkeypatch.setattr(main, "_get_github_token", lambda: "token")
+    monkeypatch.setattr(
+        main, "fetch_open_issues_with_limit",
+        lambda repo, token: (list(sample_issues), dict(sample_metadata)),
+    )
+
+    result = main._analyze_project_for_portfolio("example/repo")
+
+    assert result["fetch_metadata"]["configured_limit"] is None
+    assert result["fetch_metadata"]["partial"] is False
+
+
+
+def test_portfolio_partial_retained_per_repo(monkeypatch):
+    """A partially analyzed repository retains partial=True in its own result."""
+    import src.risk_agent.main as main
+
+    issues = [
+        {"number": 1, "title": "Issue 1", "body": "", "url": "https://github.com/example/repo/issues/1"},
+    ]
+    metadata = {
+        "returned_count": 1,
+        "configured_limit": 3,
+        "pr_excluded": 0,
+        "has_next_page": True,
+        "has_unprocessed_items_in_current_page": True,
+        "page_number": 1,
+        "partial": True,
+        "limit_reached": True,
+    }
+
+    monkeypatch.setattr(main, "_get_github_token", lambda: "token")
+    monkeypatch.setattr(
+        main, "fetch_open_issues_with_limit",
+        lambda repo, token: (list(issues), dict(metadata)),
+    )
+
+    result = main._analyze_project_for_portfolio("example/repo")
+
+    assert result["fetch_metadata"]["partial"] is True
+    assert result["fetch_metadata"]["limit_reached"] is True
+    assert result["fetch_metadata"]["has_next_page"] is True
+
+
+def test_portfolio_summary_report_structure_unchanged(monkeypatch):
+    """Portfolio summary/report structure unchanged when fetch_metadata present."""
+    from src.risk_agent.portfolio import analyze_portfolio, summarize_portfolio, generate_portfolio_report
+    from src.risk_agent.risk_engine import analyze_all, summarize_project_risk
+
+    issues = [
+        {
+            "number": 1,
+            "title": "Issue 1",
+            "body": "",
+            "url": "https://github.com/example/repo/issues/1",
+            "risk_level": "High",
+            "risk_reason": "Test",
+            "downstream_count": 0,
+            "critical_chain_length": 1,
+        },
+    ]
+    analyze_all(issues)
+    summary = summarize_project_risk(issues)
+
+    results, portfolio_summary, report = analyze_portfolio(
+        ["repo-a", "repo-b"],
+        lambda repo: {
+            "summary": summary,
+            "fetch_metadata": {
+                "returned_count": 1,
+                "configured_limit": None,
+                "pr_excluded": 0,
+                "has_next_page": False,
+                "has_unprocessed_items_in_current_page": False,
+                "page_number": 1,
+                "partial": False,
+                "limit_reached": False,
+            },
+        },
+    )
+
+    # Summary structure unchanged
+    assert portfolio_summary["project_count"] == 2
+    assert "overall_posture" in portfolio_summary
+    assert "priority_projects" in portfolio_summary
+
+    # Report structure unchanged
+    assert "# Project Risk Portfolio Report" in report
+    assert "## Priority Projects" in report
+    assert "## Project Summaries" in report
+    assert "### repo-a" in report
+    assert "### repo-b" in report
+
+    # fetch_metadata is preserved per repo but doesn't affect summary
+    assert results[0]["repo"] == "repo-a"
+    assert results[0]["fetch_metadata"]["partial"] is False
+    assert results[1]["repo"] == "repo-b"
+    assert results[1]["fetch_metadata"]["partial"] is False
