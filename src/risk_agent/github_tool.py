@@ -3,10 +3,41 @@ GitHub Issues fetcher - pulls open issues with their body text
 so we can later parse due dates and dependencies out of them.
 """
 import re
+import os
 import requests
 from datetime import datetime, date
 
 GITHUB_API = "https://api.github.com"
+
+
+def max_issues_from_env() -> int | None:
+    """Fetch the MAX_ISSUES environment variable with validation.
+
+    Returns:
+        int | None: The configured limit if valid, or None if unset.
+
+    Raises:
+        ValueError: If MAX_ISSUES is empty, zero, negative, or invalid.
+    """
+    value = os.environ.get("MAX_ISSUES")
+    if value is None:
+        return None
+    if value == "":
+        raise ValueError(
+            "MAX_ISSUES environment variable must be a positive integer or unset, got: ''"
+        )
+    try:
+        int_val = int(value)
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"MAX_ISSUES environment variable must be a positive integer or unset, "
+            f"got: {value!r}"
+        )
+    if int_val <= 0:
+        raise ValueError(
+            f"MAX_ISSUES environment variable must be a positive integer, got: {int_val}"
+        )
+    return int_val
 
 
 def fetch_open_issues(repo: str, token: str) -> list[dict]:
@@ -231,3 +262,273 @@ def enrich_issues(issues: list[dict], reference_date: date | None = None) -> lis
             issue["days_until_due"] = None
 
     return issues
+
+def fetch_open_issues_with_limit(repo: str, token: str) -> tuple[list[dict], dict]:
+    """Fetch open issues (not PRs) from a GitHub repo with a configured limit.
+
+    Returns a tuple of (issues, metadata) where metadata is a dict with
+    pagination and exclusion information.
+
+    If MAX_ISSUES is not set, behaves like fetch_open_issues (unlimited).
+    Otherwise uses MAX_ISSUES as the configured limit.
+
+    Returns:
+        tuple[list[dict], dict]: A tuple of (issues, metadata) where metadata contains:
+            - returned_count: Number of issues returned
+            - configured_limit: The MAX_ISSUES limit (None if unlimited)
+            - pr_excluded: Number of pull requests excluded
+            - has_next_page: Whether more pages are available
+            - has_unprocessed_items_in_current_page: Whether there are non-PR items
+              remaining in the last fetched page after hitting the limit
+            - page_number: The page number that was fetched
+            - partial: Whether the results are partial (limit reached with potential
+              more items available)
+    """
+    max_issues = max_issues_from_env()
+
+    url = f"{GITHUB_API}/repos/{repo}/issues"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+    }
+
+    if max_issues is None:
+        # Unlimited mode - just fetch all issues like fetch_open_issues
+        issues = []
+        page = 1
+        while True:
+            params = {"state": "open", "per_page": 100, "page": page}
+
+            try:
+                response = requests.get(url, headers=headers, params=params, timeout=15)
+            except requests.exceptions.RequestException as exc:
+                raise RuntimeError(
+                    f"Unable to fetch open issues from GitHub: {exc}"
+                ) from exc
+
+            if response.status_code == 429:
+                reset_at = response.headers.get("X-RateLimit-Reset")
+                reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
+                raise RuntimeError(
+                    f"GitHub API rate limit reached while fetching open issues "
+                    f"(HTTP 429).{reset_message}"
+                )
+
+            if response.status_code == 403:
+                details = response.text.strip()
+                if len(details) > 300:
+                    details = f"{details[:297]}..."
+                detail_message = f": {details}" if details else ""
+                raise RuntimeError(
+                    "GitHub API denied access while fetching open issues "
+                    f"(HTTP 403){detail_message}. Check token permissions and repository access."
+                )
+
+            if response.status_code != 200:
+                details = response.text.strip()
+                if len(details) > 300:
+                    details = f"{details[:297]}..."
+                detail_message = f": {details}" if details else ""
+                raise RuntimeError(
+                    f"GitHub API returned HTTP {response.status_code} while "
+                    f"fetching open issues{detail_message}"
+                )
+
+            try:
+                raw_issues = response.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"GitHub API returned invalid JSON while fetching open issues "
+                    f"(page {page})."
+                ) from exc
+
+            if not isinstance(raw_issues, list):
+                raise RuntimeError(
+                    f"GitHub API returned an unexpected response while fetching open issues "
+                    f"(page {page}): expected list, got {type(raw_issues).__name__}"
+                )
+
+            # Parse Link header for next page
+            link_header = response.headers.get("Link", "")
+            has_next = False
+            if link_header and 'rel="next"' in link_header:
+                has_next = True
+
+            for raw_issue in raw_issues:
+                # Exclude pull requests - PRs have a 'pull_request' key
+                if isinstance(raw_issue, dict) and raw_issue.get("pull_request"):
+                    continue
+                issue = {
+                    "number": raw_issue["number"],
+                    "title": raw_issue.get("title", ""),
+                    "body": raw_issue.get("body") or "",
+                    "url": raw_issue["html_url"],
+                }
+                issues.append(issue)
+
+            if not has_next:
+                break
+
+            page += 1
+
+        return issues, {
+            "returned_count": len(issues),
+            "configured_limit": None,
+            "pr_excluded": 0,
+            "has_next_page": False,
+            "has_unprocessed_items_in_current_page": False,
+            "page_number": page,
+            "partial": False,
+        }
+
+    # Limited mode - use internal function
+    return _fetch_issues_with_limit(repo, token, max_issues)
+def _fetch_issues_with_limit(repo: str, token: str, max_issues: int) -> tuple[list[dict], dict]:
+    """Internal function to fetch issues with a limit.
+
+    Returns a tuple of (issues, metadata) where metadata contains
+    pagination and exclusion information.
+
+    The implementation:
+    - Excludes pull requests before counting issues
+    - When MAX_ISSUES is reached, inspects remaining items in the already-fetched
+      page locally
+    - Correctly detects unprocessed non-PR issues in the current page: only sets
+      has_unprocessed_items_in_current_page True if at least one remaining item
+      (after the MAX_ISSUES-th valid issue) is a valid non-PR issue.
+    - Counts excluded PRs across fetched pages
+    - Records has_next_page from the actual current page response where the limit
+      is reached (not only page == 1).
+    - Never makes another API request after reaching the limit
+    - Implements the partial formula: limit_reached and (has_next_page or
+      has_unprocessed_items_in_current_page)
+    """
+    url = f"{GITHUB_API}/repos/{repo}/issues"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    issues = []
+    page = 1
+    pr_excluded_count = 0
+    has_next_page = True  # will be set from first response
+    issues_collected = 0
+
+    while True:
+        params = {"state": "open", "per_page": 100, "page": page}
+
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=15)
+        except requests.exceptions.RequestException as exc:
+            raise RuntimeError(
+                f"Unable to fetch open issues from GitHub: {exc}"
+            ) from exc
+
+        if response.status_code == 429:
+            reset_at = response.headers.get("X-RateLimit-Reset")
+            reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
+            raise RuntimeError(
+                f"GitHub API rate limit reached while fetching open issues "
+                f"(HTTP 429).{reset_message}"
+            )
+
+        if response.status_code == 403:
+            details = response.text.strip()
+            if len(details) > 300:
+                details = f"{details[:297]}..."
+            detail_message = f": {details}" if details else ""
+            raise RuntimeError(
+                "GitHub API denied access while fetching open issues "
+                f"(HTTP 403){detail_message}. Check token permissions and repository access."
+            )
+
+        if response.status_code != 200:
+            details = response.text.strip()
+            if len(details) > 300:
+                details = f"{details[:297]}..."
+            detail_message = f": {details}" if details else ""
+            raise RuntimeError(
+                f"GitHub API returned HTTP {response.status_code} while "
+                f"fetching open issues{detail_message}"
+            )
+
+        try:
+            raw_issues = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                f"GitHub API returned invalid JSON while fetching open issues "
+                f"(page {page})."
+            ) from exc
+
+        if not isinstance(raw_issues, list):
+            raise RuntimeError(
+                f"GitHub API returned an unexpected response while fetching open issues "
+                f"(page {page}): expected list, got {type(raw_issues).__name__}"
+            )
+
+        # Parse Link header for next page
+        link_header = response.headers.get("Link", "")
+        has_next = False
+        if link_header and 'rel="next"' in link_header:
+            has_next = True
+        has_next_page = has_next
+
+        limit_reached = False
+        has_unprocessed_items_in_current_page = False
+
+        for raw_issue in raw_issues:
+            # Exclude pull requests - PRs have a 'pull_request' key
+            if isinstance(raw_issue, dict) and raw_issue.get("pull_request"):
+                pr_excluded_count += 1
+                continue
+
+            # Check if we've already collected max_issues issues
+            if issues_collected >= max_issues:
+                # We've reached the limit; this and subsequent non-PR issues are
+                # "remaining" in the current page
+                has_unprocessed_items_in_current_page = True
+                continue  # Don't add to issues
+
+            # Process the issue (we haven't reached the limit yet)
+            issue = {
+                "number": raw_issue["number"],
+                "title": raw_issue.get("title", ""),
+                "body": raw_issue.get("body") or "",
+                "url": raw_issue["html_url"],
+            }
+            issues.append(issue)
+            issues_collected += 1
+
+        if issues_collected >= max_issues and not has_unprocessed_items_in_current_page:
+            # Limit was reached exactly at the end of available issues in the page
+            # or the page has no remaining non-PR issues after the limit
+            pass  # has_unprocessed_items_in_current_page stays False
+
+        if issues_collected >= max_issues:
+            limit_reached = True
+            # We've reached the limit; don't fetch another page
+            break
+
+        # Check if there's a next page
+        if not has_next:
+            break
+
+        page += 1
+
+    # Compute metadata
+    configured_limit = max_issues
+    returned_count = len(issues)
+    partial = limit_reached and (has_next_page or has_unprocessed_items_in_current_page)
+
+    metadata = {
+        "returned_count": returned_count,
+        "configured_limit": configured_limit,
+        "pr_excluded": pr_excluded_count,
+        "has_next_page": has_next_page,
+        "has_unprocessed_items_in_current_page": has_unprocessed_items_in_current_page,
+        "page_number": page,
+        "partial": partial,
+        "limit_reached": limit_reached,
+    }
+
+    return issues, metadata

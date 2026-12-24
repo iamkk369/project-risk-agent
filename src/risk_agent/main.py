@@ -12,7 +12,7 @@ import sys
 import argparse
 from dotenv import load_dotenv
 
-from .github_tool import fetch_open_issues, enrich_issues
+from .github_tool import fetch_open_issues, fetch_open_issues_with_limit, enrich_issues
 from .risk_engine import analyze_all, summarize_project_risk
 from .report import generate_report
 from .history import load_latest_history, compare_history, save_snapshot
@@ -150,7 +150,7 @@ def _run_pipeline_with_state(repo: str | None = None) -> tuple[str, dict]:
     log_event(20, "analysis_started", "Project risk analysis started")
     github_token, github_repo = _get_runtime_config(repo)
 
-    issues = fetch_open_issues(github_repo, github_token)
+    issues, fetch_metadata = fetch_open_issues_with_limit(github_repo, github_token)
     issues = enrich_issues(issues)
     issues = analyze_all(issues)
     project_summary = summarize_project_risk(issues)
@@ -171,6 +171,7 @@ def _run_pipeline_with_state(repo: str | None = None) -> tuple[str, dict]:
         "issues": issues,
         "project_summary": project_summary,
         "trajectory": trajectory,
+        "fetch_metadata": fetch_metadata,
     }
 
     return report_md, analysis_state
@@ -189,21 +190,27 @@ def run_portfolio() -> str:
         raise RuntimeError("Set PROJECT_REPOS to a comma-separated list of owner/repo values.")
     results, _, report = analyze_portfolio(
         repos,
-        lambda project_repo: {
-            "summary": summarize_project_risk(
-                _analyze_project_for_portfolio(project_repo)
-            )
-        },
+        lambda project_repo: (lambda analyzed: {
+            "summary": summarize_project_risk(analyzed["issues"]),
+            "fetch_metadata": analyzed["fetch_metadata"],
+        })(_analyze_project_for_portfolio(project_repo)),
     )
     return report
 
 
-def _analyze_project_for_portfolio(repo: str) -> list[dict]:
-    """Run deterministic analysis for one repository without writing its report."""
+def _analyze_project_for_portfolio(repo: str) -> dict:
+    """Run deterministic analysis for one repository without writing its report.
+
+    Fetches issues with the configured MAX_ISSUES limit and preserves the
+    per-repository fetch metadata so each repository's result stays isolated.
+    """
     github_token = _get_github_token()
-    issues = fetch_open_issues(repo, github_token)
+    issues, fetch_metadata = fetch_open_issues_with_limit(repo, github_token)
     issues = enrich_issues(issues)
-    return analyze_all(issues)
+    return {
+        "issues": analyze_all(issues),
+        "fetch_metadata": fetch_metadata,
+    }
 
 def _safe_print(text: str) -> None:
     """Print text to stdout without crashing on console-unsupported characters."""
