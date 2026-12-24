@@ -66,7 +66,9 @@ def _deadline_line(issue: dict) -> str:
     return f"- **Due:** no due date {DEADLINE_STATUS_EMOJI['missing']}"
 
 
-def generate_report(issues: list[dict], repo: str, trajectory: dict | None = None) -> str:
+def generate_report(
+    issues: list[dict], repo: str, trajectory: dict | None = None, fetch_metadata: dict | None = None
+) -> str:
     high = [i for i in issues if i["risk_level"] == "High"]
     medium = [i for i in issues if i["risk_level"] == "Medium"]
     low = [i for i in issues if i["risk_level"] == "Low"]
@@ -96,6 +98,31 @@ def generate_report(issues: list[dict], repo: str, trajectory: dict | None = Non
             f"({summary['bottleneck_downstream_count']} downstream, "
             f"chain depth {summary['bottleneck_chain_length']})"
         )
+
+    # Partial analysis warning - rendered only when results are truncated
+    if fetch_metadata is not None and fetch_metadata.get("partial") is True:
+        returned_count = fetch_metadata.get("returned_count", 0)
+        configured_limit = fetch_metadata.get("configured_limit")
+        has_unprocessed = fetch_metadata.get("has_unprocessed_items_in_current_page", False)
+        has_next_page = fetch_metadata.get("has_next_page", False)
+
+        lines.append("")
+        lines.append("## ⚠️ Partial Analysis")
+
+        if configured_limit is not None:
+            lines.append(f"- **Configured issue limit:** {configured_limit}")
+        lines.append(f"- **Issues analyzed:** {returned_count}")
+
+        details = []
+        if has_unprocessed:
+            details.append("additional issues remain unprocessed in the current page")
+        if has_next_page:
+            details.append("additional pages of results exist")
+        if details:
+            lines.append("- " + "; ".join(details) + ".")
+        lines.append("- Risk findings may not represent the complete repository.")
+        lines.append("")
+
     focus = summary.get("recommended_focus_issue")
     if focus is not None:
         focus_issue = next((i for i in issues if i["number"] == focus), None)
