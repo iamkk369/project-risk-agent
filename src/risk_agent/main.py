@@ -160,7 +160,7 @@ def _run_pipeline_with_state(repo: str | None = None) -> tuple[str, dict]:
     previous = load_latest_history(history_path, repository=github_repo)
     trajectory = compare_history(previous, issues, project_summary)
 
-    report_md = generate_report(issues, github_repo, trajectory)
+    report_md = generate_report(issues, github_repo, trajectory, fetch_metadata)
     s3_uri = persist_report_to_s3(report_md, github_repo)
     if s3_uri:
         log_event(20, "report_persisted", "Risk report persisted to S3", repository=github_repo, s3_uri=s3_uri)

@@ -300,6 +300,119 @@ def test_generate_report_formats_risk_groups_and_issue_details():
     assert "- #3 Healthy task" in report
 
 
+# M1.1.5: Partial analysis reporting regression tests
+
+
+def test_generate_report_partial_warning_present():
+    """Partial analysis metadata renders the ⚠️ Partial Analysis section with the actual
+    configured limit and returned issue count, and distinguishes unprocessed items in the
+    current page from additional pages of results."""
+    issues = [
+        make_issue(
+            1,
+            title="Critical task",
+            risk_level="High",
+            risk_reason="Blocked by overdue upstream task.",
+            recommended_action="Escalate.",
+        ),
+    ]
+    metadata = {
+        "partial": True,
+        "configured_limit": 5,
+        "returned_count": 5,
+        "has_unprocessed_items_in_current_page": True,
+        "has_next_page": True,
+        "page_number": 1,
+        "limit_reached": True,
+    }
+
+    report = generate_report(issues, "example/repo", fetch_metadata=metadata)
+
+    # Warning section present
+    assert "## ⚠️ Partial Analysis" in report
+    # Actual configured limit and returned issue count are displayed
+    assert "- **Configured issue limit:** 5" in report
+    assert "- **Issues analyzed:** 5" in report
+    # Warning distinguishes additional pages from unprocessed issues
+    assert "additional issues remain unprocessed in the current page" in report
+    assert "additional pages of results exist" in report
+    assert "- Risk findings may not represent the complete repository." in report
+
+
+def test_generate_report_no_warning_when_complete():
+    """Metadata with partial=False must not render the partial analysis warning."""
+    issues = [
+        make_issue(
+            1,
+            title="Critical task",
+            risk_level="High",
+            risk_reason="Blocked.",
+            recommended_action="Escalate.",
+        ),
+    ]
+    metadata = {
+        "partial": False,
+        "configured_limit": 5,
+        "returned_count": 5,
+        "has_unprocessed_items_in_current_page": False,
+        "has_next_page": False,
+        "page_number": 1,
+        "limit_reached": False,
+    }
+
+    report = generate_report(issues, "example/repo", fetch_metadata=metadata)
+
+    assert "## ⚠️ Partial Analysis" not in report
+    assert "- **Configured issue limit:**" not in report
+    assert "- **Issues analyzed:**" not in report
+
+
+def test_generate_report_no_warning_without_metadata():
+    """Calling generate_report with the original arguments (no fetch_metadata) works and
+    renders no partial analysis warning."""
+    issues = [
+        make_issue(
+            1,
+            title="Critical task",
+            risk_level="High",
+            risk_reason="Blocked.",
+            recommended_action="Escalate.",
+        ),
+    ]
+
+    report = generate_report(issues, "example/repo")
+
+    assert "# Project Risk Report — example/repo" in report
+    assert "## ⚠️ Partial Analysis" not in report
+
+
+def test_generate_report_no_warning_when_unlimited():
+    """Unlimited mode metadata (partial=False, configured_limit=None) renders no partial
+    analysis warning."""
+    issues = [
+        make_issue(
+            1,
+            title="Critical task",
+            risk_level="High",
+            risk_reason="Blocked.",
+            recommended_action="Escalate.",
+        ),
+    ]
+    metadata = {
+        "partial": False,
+        "configured_limit": None,
+        "returned_count": 101,
+        "has_unprocessed_items_in_current_page": False,
+        "has_next_page": False,
+        "page_number": 1,
+        "limit_reached": False,
+    }
+
+    report = generate_report(issues, "example/repo", fetch_metadata=metadata)
+
+    assert "## ⚠️ Partial Analysis" not in report
+
+
 def test_summarize_project_risk_identifies_bottleneck_and_exposure():
     issues = [
         make_issue(1, title="Root", blocks=[2], is_overdue=True, days_overdue=2),
@@ -2439,3 +2552,114 @@ def test_portfolio_summary_report_structure_unchanged(monkeypatch):
     assert results[0]["fetch_metadata"]["partial"] is False
     assert results[1]["repo"] == "repo-b"
     assert results[1]["fetch_metadata"]["partial"] is False
+
+
+def test_portfolio_partial_warning_per_repo():
+    """Only the repository whose fetch_metadata has partial=True receives the per-repo
+    partial analysis warning; the other repository is unaffected."""
+    summary_critical = {
+        "posture": "Critical",
+        "high_count": 1,
+        "medium_count": 0,
+        "low_count": 0,
+        "unassessed_count": 0,
+        "risk_count": 1,
+        "affected_issue_count": 0,
+        "total_issues": 1,
+        "bottleneck_issue": 1,
+        "bottleneck_title": "Critical bottleneck",
+        "bottleneck_downstream_count": 1,
+    }
+    summary_on_track = {
+        "posture": "On Track",
+        "high_count": 0,
+        "medium_count": 0,
+        "low_count": 2,
+        "unassessed_count": 1,
+        "risk_count": 0,
+        "affected_issue_count": 0,
+        "total_issues": 3,
+        "bottleneck_issue": None,
+        "bottleneck_title": None,
+        "bottleneck_downstream_count": 0,
+    }
+
+    results = [
+        {
+            "repo": "org/partial-repo",
+            "summary": dict(summary_critical),
+            "fetch_metadata": {
+                "partial": True,
+                "configured_limit": 3,
+                "returned_count": 3,
+                "has_unprocessed_items_in_current_page": False,
+                "has_next_page": True,
+                "page_number": 1,
+                "limit_reached": True,
+            },
+        },
+        {
+            "repo": "org/complete-repo",
+            "summary": dict(summary_on_track),
+            "fetch_metadata": {
+                "partial": False,
+                "configured_limit": None,
+                "returned_count": 10,
+                "has_unprocessed_items_in_current_page": False,
+                "has_next_page": False,
+                "page_number": 1,
+                "limit_reached": False,
+            },
+        },
+    ]
+
+    from src.risk_agent.portfolio import generate_portfolio_report
+
+    report = generate_portfolio_report(results)
+
+    # Affected repository: warning present with correct repo id and metadata values
+    assert "### org/partial-repo" in report
+    assert (
+        "- **⚠️ Partial analysis:** 3 issue(s) analyzed out of the configured limit of 3."
+        in report
+    )
+    assert "additional pages of results exist." in report
+    assert "- Risk findings may not represent the complete repository." in report
+
+    # Unaffected repository: no partial analysis warning in its section
+    complete_section = report[report.index("### org/complete-repo"):]
+    assert "- **⚠️ Partial analysis:**" not in complete_section
+
+
+def test_portfolio_report_without_fetch_metadata():
+    """Portfolio results that omit the fetch_metadata key still render a valid report."""
+    summary_on_track = {
+        "posture": "On Track",
+        "high_count": 0,
+        "medium_count": 0,
+        "low_count": 2,
+        "unassessed_count": 1,
+        "risk_count": 0,
+        "affected_issue_count": 0,
+        "total_issues": 3,
+        "bottleneck_issue": None,
+        "bottleneck_title": None,
+        "bottleneck_downstream_count": 0,
+    }
+
+    results = [
+        {
+            "repo": "org/no-metadata-repo",
+            "summary": dict(summary_on_track),
+        },
+    ]
+
+    from src.risk_agent.portfolio import generate_portfolio_report
+
+    report = generate_portfolio_report(results)
+
+    assert "# Project Risk Portfolio Report" in report
+    assert "### org/no-metadata-repo" in report
+    assert "- **Posture:** On Track" in report
+    assert "- **⚠️ Partial analysis:**" not in report
+

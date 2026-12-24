@@ -97,6 +97,29 @@ def generate_portfolio_report(results: list[dict]) -> str:
                 f"- **Primary bottleneck:** #{summary['bottleneck_issue']} — "
                 f"{summary['bottleneck_title']}"
             )
+
+        # Per-repository partial analysis warning
+        fetch_metadata = result.get("fetch_metadata") or {}
+        if fetch_metadata.get("partial") is True:
+            returned_count = fetch_metadata.get("returned_count", 0)
+            configured_limit = fetch_metadata.get("configured_limit")
+            limit_text = (
+                f" out of the configured limit of {configured_limit}"
+                if configured_limit is not None
+                else ""
+            )
+            lines.append(
+                f"- **⚠️ Partial analysis:** {returned_count} issue(s) analyzed{limit_text}."
+            )
+            reasons = []
+            if fetch_metadata.get("has_unprocessed_items_in_current_page"):
+                reasons.append("additional issues remain unprocessed in the current page")
+            if fetch_metadata.get("has_next_page"):
+                reasons.append("additional pages of results exist")
+            if reasons:
+                lines.append("- " + "; ".join(reasons) + ".")
+            lines.append("- Risk findings may not represent the complete repository.")
+
         lines.append("")
     return "\n".join(lines)
 
