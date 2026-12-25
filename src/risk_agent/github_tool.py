@@ -443,6 +443,7 @@ def fetch_open_issues_with_limit(repo: str, token: str) -> tuple[list[dict], dic
     if max_issues is None:
         # Unlimited mode - just fetch all issues like fetch_open_issues
         issues = []
+        pr_excluded_count = 0
         page = 1
         while True:
             params = {"state": "open", "per_page": 100, "page": page}
@@ -472,6 +473,7 @@ def fetch_open_issues_with_limit(repo: str, token: str) -> tuple[list[dict], dic
             for raw_issue in raw_issues:
                 # Exclude pull requests - PRs have a 'pull_request' key
                 if isinstance(raw_issue, dict) and raw_issue.get("pull_request"):
+                    pr_excluded_count += 1
                     continue
                 issue = {
                     "number": raw_issue["number"],
@@ -489,7 +491,7 @@ def fetch_open_issues_with_limit(repo: str, token: str) -> tuple[list[dict], dic
         return issues, {
             "returned_count": len(issues),
             "configured_limit": None,
-            "pr_excluded": 0,
+            "pr_excluded": pr_excluded_count,
             "has_next_page": False,
             "has_unprocessed_items_in_current_page": False,
             "page_number": page,
