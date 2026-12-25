@@ -4,10 +4,17 @@ so we can later parse due dates and dependencies out of them.
 """
 import re
 import os
+import time
+from email.utils import parsedate_to_datetime
 import requests
 from datetime import datetime, date
 
 GITHUB_API = "https://api.github.com"
+
+# Retry configuration constants
+MAX_RETRIES = 3
+BACKOFF_BASE = 1.0  # seconds, exponential backoff multiplier base
+MAX_SERVER_WAIT = 60  # seconds, maximum server-directed wait before failing
 
 
 def max_issues_from_env() -> int | None:
@@ -40,6 +47,177 @@ def max_issues_from_env() -> int | None:
     return int_val
 
 
+def _is_rate_limited_403(response) -> bool:
+    remaining = response.headers.get("X-RateLimit-Remaining")
+    if remaining is not None:
+        try:
+            if int(remaining) == 0:
+                return True
+        except (ValueError, TypeError):
+            pass
+    try:
+        body = (response.text or "").lower()
+    except Exception:
+        body = ""
+    rate_limit_indicators = ("rate limit", "rate_limit", "abuse", "secondary")
+    return any(indicator in body for indicator in rate_limit_indicators)
+
+
+def _parse_retry_after(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        pass
+    try:
+        retry_dt = parsedate_to_datetime(value)
+        now_dt = datetime.now()
+        delta = int((retry_dt - now_dt).total_seconds())
+        return max(delta, 0)
+    except Exception:
+        return None
+
+
+def _parse_reset_timestamp(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _compute_server_wait(response) -> int | None:
+    retry_after = response.headers.get("Retry-After")
+    wait = _parse_retry_after(retry_after)
+    if wait is not None:
+        return wait
+    reset_at = _parse_reset_timestamp(response.headers.get("X-RateLimit-Reset"))
+    if reset_at is not None:
+        now = int(time.time())
+        wait = reset_at - now
+        return max(wait, 1)
+    return None
+
+
+def _github_get_with_retry(url: str, headers: dict, params: dict, timeout: int = 15):
+    last_exc = None
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = requests.get(url, headers=headers, params=params, timeout=timeout)
+        except requests.exceptions.RequestException as exc:
+            last_exc = exc
+            if attempt < MAX_RETRIES - 1:
+                delay = BACKOFF_BASE * (2 ** attempt)
+                time.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"Unable to fetch open issues from GitHub: {exc}"
+            ) from exc
+
+        if response.status_code == 200:
+            return response
+
+        if response.status_code == 429:
+            server_wait = _compute_server_wait(response)
+            reset_at = response.headers.get("X-RateLimit-Reset")
+            reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
+
+            if server_wait is not None:
+                if server_wait > MAX_SERVER_WAIT:
+                    raise RuntimeError(
+                        f"GitHub API rate limit reached while fetching open issues "
+                        f"(HTTP 429). Server-directed wait of {server_wait}s exceeds "
+                        f"maximum allowed wait of {MAX_SERVER_WAIT}s.{reset_message}"
+                    )
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(min(server_wait, MAX_SERVER_WAIT))
+                    continue
+            elif attempt < MAX_RETRIES - 1:
+                # No usable server-directed wait; fall back to exponential backoff
+                delay = BACKOFF_BASE * (2 ** attempt)
+                time.sleep(delay)
+                continue
+
+            raise RuntimeError(
+                f"GitHub API rate limit reached while fetching open issues "
+                f"(HTTP 429).{reset_message}"
+            )
+
+        if response.status_code == 403:
+            if _is_rate_limited_403(response):
+                server_wait = _compute_server_wait(response)
+                reset_at = response.headers.get("X-RateLimit-Reset")
+                reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
+
+                if server_wait is not None:
+                    if server_wait > MAX_SERVER_WAIT:
+                        raise RuntimeError(
+                            f"GitHub API denied access while fetching open issues "
+                            f"(HTTP 403). Server-directed wait of {server_wait}s exceeds "
+                            f"maximum allowed wait of {MAX_SERVER_WAIT}s.{reset_message}"
+                        )
+                    if attempt < MAX_RETRIES - 1:
+                        time.sleep(min(server_wait, MAX_SERVER_WAIT))
+                        continue
+                elif attempt < MAX_RETRIES - 1:
+                    # No usable server-directed wait; fall back to exponential backoff
+                    delay = BACKOFF_BASE * (2 ** attempt)
+                    time.sleep(delay)
+                    continue
+
+                details = response.text.strip()
+                if len(details) > 300:
+                    details = f"{details[:297]}..."
+                detail_message = f": {details}" if details else ""
+                raise RuntimeError(
+                    f"GitHub API denied access while fetching open issues "
+                    f"(HTTP 403){detail_message}. Check token permissions and "
+                    f"repository access.{reset_message}"
+                )
+
+            details = response.text.strip()
+            if len(details) > 300:
+                details = f"{details[:297]}..."
+            detail_message = f": {details}" if details else ""
+            raise RuntimeError(
+                f"GitHub API denied access while fetching open issues "
+                f"(HTTP 403){detail_message}. Check token permissions and "
+                f"repository access."
+            )
+
+        if 500 <= response.status_code < 600:
+            if attempt < MAX_RETRIES - 1:
+                delay = BACKOFF_BASE * (2 ** attempt)
+                time.sleep(delay)
+                continue
+            details = response.text.strip()
+            if len(details) > 300:
+                details = f"{details[:297]}..."
+            detail_message = f": {details}" if details else ""
+            raise RuntimeError(
+                f"GitHub API returned HTTP {response.status_code} while "
+                f"fetching open issues{detail_message}"
+            )
+
+        details = response.text.strip()
+        if len(details) > 300:
+            details = f"{details[:297]}..."
+        detail_message = f": {details}" if details else ""
+        raise RuntimeError(
+            f"GitHub API returned HTTP {response.status_code} while "
+            f"fetching open issues{detail_message}"
+        )
+
+    if last_exc:
+        raise RuntimeError(
+            f"Unable to fetch open issues from GitHub: {last_exc}"
+        ) from last_exc
+    raise RuntimeError("Unable to fetch open issues from GitHub after retries exhausted")
+
+
 def fetch_open_issues(repo: str, token: str) -> list[dict]:
     """
     Fetch all open issues (not PRs) from a GitHub repo.
@@ -55,40 +233,7 @@ def fetch_open_issues(repo: str, token: str) -> list[dict]:
     while True:
         params = {"state": "open", "per_page": 100, "page": page}
 
-        try:
-            response = requests.get(url, headers=headers, params=params, timeout=15)
-        except requests.exceptions.RequestException as exc:
-            raise RuntimeError(
-                f"Unable to fetch open issues from GitHub: {exc}"
-            ) from exc
-
-        if response.status_code == 429:
-            reset_at = response.headers.get("X-RateLimit-Reset")
-            reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
-            raise RuntimeError(
-                f"GitHub API rate limit reached while fetching open issues "
-                f"(HTTP 429).{reset_message}"
-            )
-
-        if response.status_code == 403:
-            details = response.text.strip()
-            if len(details) > 300:
-                details = f"{details[:297]}..."
-            detail_message = f": {details}" if details else ""
-            raise RuntimeError(
-                "GitHub API denied access while fetching open issues "
-                f"(HTTP 403){detail_message}. Check token permissions and repository access."
-            )
-
-        if response.status_code != 200:
-            details = response.text.strip()
-            if len(details) > 300:
-                details = f"{details[:297]}..."
-            detail_message = f": {details}" if details else ""
-            raise RuntimeError(
-                f"GitHub API returned HTTP {response.status_code} while "
-                f"fetching open issues{detail_message}"
-            )
+        response = _github_get_with_retry(url, headers, params)
 
         try:
             raw_issues = response.json()
@@ -299,40 +444,7 @@ def fetch_open_issues_with_limit(repo: str, token: str) -> tuple[list[dict], dic
         while True:
             params = {"state": "open", "per_page": 100, "page": page}
 
-            try:
-                response = requests.get(url, headers=headers, params=params, timeout=15)
-            except requests.exceptions.RequestException as exc:
-                raise RuntimeError(
-                    f"Unable to fetch open issues from GitHub: {exc}"
-                ) from exc
-
-            if response.status_code == 429:
-                reset_at = response.headers.get("X-RateLimit-Reset")
-                reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
-                raise RuntimeError(
-                    f"GitHub API rate limit reached while fetching open issues "
-                    f"(HTTP 429).{reset_message}"
-                )
-
-            if response.status_code == 403:
-                details = response.text.strip()
-                if len(details) > 300:
-                    details = f"{details[:297]}..."
-                detail_message = f": {details}" if details else ""
-                raise RuntimeError(
-                    "GitHub API denied access while fetching open issues "
-                    f"(HTTP 403){detail_message}. Check token permissions and repository access."
-                )
-
-            if response.status_code != 200:
-                details = response.text.strip()
-                if len(details) > 300:
-                    details = f"{details[:297]}..."
-                detail_message = f": {details}" if details else ""
-                raise RuntimeError(
-                    f"GitHub API returned HTTP {response.status_code} while "
-                    f"fetching open issues{detail_message}"
-                )
+            response = _github_get_with_retry(url, headers, params)
 
             try:
                 raw_issues = response.json()
@@ -417,40 +529,7 @@ def _fetch_issues_with_limit(repo: str, token: str, max_issues: int) -> tuple[li
     while True:
         params = {"state": "open", "per_page": 100, "page": page}
 
-        try:
-            response = requests.get(url, headers=headers, params=params, timeout=15)
-        except requests.exceptions.RequestException as exc:
-            raise RuntimeError(
-                f"Unable to fetch open issues from GitHub: {exc}"
-            ) from exc
-
-        if response.status_code == 429:
-            reset_at = response.headers.get("X-RateLimit-Reset")
-            reset_message = f" Rate limit resets at {reset_at}." if reset_at else ""
-            raise RuntimeError(
-                f"GitHub API rate limit reached while fetching open issues "
-                f"(HTTP 429).{reset_message}"
-            )
-
-        if response.status_code == 403:
-            details = response.text.strip()
-            if len(details) > 300:
-                details = f"{details[:297]}..."
-            detail_message = f": {details}" if details else ""
-            raise RuntimeError(
-                "GitHub API denied access while fetching open issues "
-                f"(HTTP 403){detail_message}. Check token permissions and repository access."
-            )
-
-        if response.status_code != 200:
-            details = response.text.strip()
-            if len(details) > 300:
-                details = f"{details[:297]}..."
-            detail_message = f": {details}" if details else ""
-            raise RuntimeError(
-                f"GitHub API returned HTTP {response.status_code} while "
-                f"fetching open issues{detail_message}"
-            )
+        response = _github_get_with_retry(url, headers, params)
 
         try:
             raw_issues = response.json()

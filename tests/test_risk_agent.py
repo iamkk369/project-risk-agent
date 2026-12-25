@@ -2,6 +2,7 @@ from datetime import date, datetime
 from unittest.mock import Mock
 
 import json
+import time
 import pytest
 import requests
 import httpx
@@ -158,6 +159,319 @@ def test_fetch_open_issues_reports_forbidden_as_access_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="denied access.*HTTP 403"):
         fetch_open_issues("example/repo", "token")
+
+
+# =====================================================================
+# M1.2: GitHub API retry and rate-limit handling regression tests
+# =====================================================================
+
+def _mock_sleep_noop(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda x: None)
+
+
+def test_github_get_retries_on_network_timeout_then_success(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise requests.exceptions.Timeout("connection timed out")
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_retries_on_connection_error_then_success(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise requests.exceptions.ConnectionError("connection refused")
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_retry_exhausted_after_network_failures(monkeypatch):
+    call_count = 0
+
+    def always_timeout(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise requests.exceptions.Timeout("connection timed out")
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", always_timeout)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    with pytest.raises(RuntimeError, match="Unable to fetch open issues"):
+        _github_get_with_retry(
+            "https://api.github.com/repos/example/repo/issues",
+            {"Authorization": "token test"},
+            {},
+        )
+    assert call_count == 3
+
+
+def test_github_get_retries_on_5xx_then_success(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return api_response(500, {"message": "Internal Server Error"})
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_429_retries_with_retry_after(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            response = api_response(429, {"message": "rate limited"})
+            response.headers = {"Retry-After": "1"}
+            return response
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_429_retries_with_x_ratelimit_reset(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            response = api_response(429, {"message": "rate limited"})
+            future_reset = int(time.time()) + 2
+            response.headers = {"X-RateLimit-Reset": str(future_reset)}
+            return response
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_429_exhausts_all_attempts(monkeypatch):
+    call_count = 0
+
+    def always_rate_limited(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        response = api_response(429, {"message": "rate limited"})
+        response.headers = {"X-RateLimit-Reset": str(int(time.time()) + 100)}
+        return response
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", always_rate_limited)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    with pytest.raises(RuntimeError, match="rate limit.*HTTP 429"):
+        _github_get_with_retry(
+            "https://api.github.com/repos/example/repo/issues",
+            {"Authorization": "token test"},
+            {},
+        )
+    assert call_count == 1
+
+
+def test_github_get_403_normal_permission_fails_immediately(monkeypatch):
+    call_count = 0
+
+    def always_forbidden(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        response = api_response(403, {"message": "Resource not accessible"}, text="Resource not accessible")
+        response.headers = {}
+        return response
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", always_forbidden)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    with pytest.raises(RuntimeError, match="denied access.*HTTP 403"):
+        _github_get_with_retry(
+            "https://api.github.com/repos/example/repo/issues",
+            {"Authorization": "token test"},
+            {},
+        )
+    assert call_count == 1
+
+
+def test_github_get_403_rate_limited_follows_retry_policy(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            response = api_response(403, {"message": "API rate limit exceeded"}, text="API rate limit exceeded")
+            response.headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 2)}
+            return response
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_400_fails_immediately(monkeypatch):
+    call_count = 0
+
+    def always_bad_request(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return api_response(400, {"message": "Bad Request"}, text="Bad Request")
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", always_bad_request)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        _github_get_with_retry(
+            "https://api.github.com/repos/example/repo/issues",
+            {"Authorization": "token test"},
+            {},
+        )
+    assert call_count == 1
+
+
+def test_github_get_invalid_retry_after_handled_safely(monkeypatch):
+    call_count = 0
+
+    def flaky_get(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            response = api_response(429, {"message": "rate limited"})
+            response.headers = {"Retry-After": "not-a-number"}
+            return response
+        return api_response(200, [{"number": 1, "title": "Test"}])
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", flaky_get)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    response = _github_get_with_retry(
+        "https://api.github.com/repos/example/repo/issues",
+        {"Authorization": "token test"},
+        {},
+    )
+    assert response.status_code == 200
+    assert call_count == 2
+
+
+def test_github_get_server_wait_above_max_rejected(monkeypatch):
+    call_count = 0
+
+    def always_rate_limited_long_wait(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        response = api_response(429, {"message": "rate limited"})
+        response.headers = {"Retry-After": "300"}
+        return response
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", always_rate_limited_long_wait)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    with pytest.raises(RuntimeError, match="exceeds.*maximum allowed wait"):
+        _github_get_with_retry(
+            "https://api.github.com/repos/example/repo/issues",
+            {"Authorization": "token test"},
+            {},
+        )
+    assert call_count == 1
+
+
+def test_github_get_429_exhausts_all_attempts_with_short_waits(monkeypatch):
+    """HTTP 429 with short server waits on all attempts exhausts retries."""
+    call_count = 0
+
+    def always_rate_limited_short_wait(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        response = api_response(429, {"message": "rate limited"})
+        response.headers = {"Retry-After": "1"}
+        return response
+
+    _mock_sleep_noop(monkeypatch)
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", always_rate_limited_short_wait)
+
+    from src.risk_agent.github_tool import _github_get_with_retry
+    with pytest.raises(RuntimeError, match="rate limit.*HTTP 429"):
+        _github_get_with_retry(
+            "https://api.github.com/repos/example/repo/issues",
+            {"Authorization": "token test"},
+            {},
+        )
+    assert call_count == 3  # MAX_RETRIES total attempts
 
 
 def test_calculate_risk_marks_overdue_blocker_high():
@@ -1517,12 +1831,12 @@ def test_fetch_open_issues_with_limit_returns_tuple_contract(monkeypatch):
     assert len(issues) == 0  # The only issue is a PR, so 0 returned
 
 
-def test_pr_exclusion_count_across_pages():
+def test_pr_exclusion_count_across_pages(monkeypatch):
     """M1.1: PR exclusion count across fetched pages."""
     from src.risk_agent.github_tool import _fetch_issues_with_limit
 
-    # Page 1: 2 real issues, 1 PR
-    # Page 2: 2 real issues, 1 PR
+    # Page 1: 3 real issues, 1 PR, with a next-page Link header so page 2 is fetched
+    # Page 2: 2 real issues, 1 PR, no further Link header (last page)
     # Limit=10 (enough to fetch both pages)
     page1_issues = [
         {
