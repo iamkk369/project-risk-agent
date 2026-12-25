@@ -158,7 +158,7 @@ git diff --check
 **Execution:**
 
 ```bash
-python -m risk_agent.main --local --repo pallets/flask
+python -m src.risk_agent.main --local --repo pallets/flask
 ```
 
 **Actual result:**
@@ -252,11 +252,99 @@ itself is repository-agnostic.
 
 ## Author
 
-**Khilankumar Rajput**  
+**Khilankumar Rajput**
 GitHub: [@iamkk369](https://github.com/iamkk369)
 
 Built for the AWS Agents for Humans Hackathon 2026.
-
 ## License
 
 MIT
+
+### Gemini Mode Behavior
+
+Gemini Mode combines deterministic risk analysis with LLM-enhanced executive reasoning. The flow is:
+
+1. Run the deterministic pipeline once and get analysis state
+2. Build a compact structured summary from the analysis (not the full Markdown report)
+3. Pass the compact summary to Gemini for executive interpretation
+4. Combine the Gemini summary with the existing deterministic report
+
+#### Gemini Success
+
+- Executive summary is returned
+- Deterministic findings remain intact
+
+#### Gemini Token-Limit Failure
+
+- Exception is handled
+- Deterministic report is returned
+- No duplicate pipeline execution occurs
+
+#### Gemini Timeout
+
+- The Gemini request uses a 30-second timeout via `HttpOptions`.
+- If Gemini times out, an `httpx.TimeoutException` is caught.
+- The deterministic report is preserved and printed.
+- No duplicate pipeline execution occurs.
+
+#### Large Repository
+
+- Gemini receives compact structured data
+- Full issue-by-issue report is not passed to Gemini
+
+#### Missing Metadata
+
+- No unsupported claim of verified project health is generated
+
+#### Single Pipeline Execution
+
+- Verify that the deterministic pipeline runs exactly once per Gemini invocation
+
+---
+
+### Metadata Limitations
+
+The deterministic analysis is the source of truth for risk classifications and issue evidence.
+
+- If no due dates or dependency relationships are recognized, Gemini must not claim that the repository is demonstrably healthy or that delivery is on track.
+- It should explain that the available issue metadata is insufficient to establish delivery health.
+- Gemini must not invent issue IDs, due dates, dependency relationships, risk classifications, project milestones, or repository activity facts not present in the supplied evidence.
+
+#### Evidence-Grounded Response
+
+The Gemini summary must distinguish:
+
+1. Verified deterministic findings
+2. Reasonable interpretation of those findings
+3. Missing or unavailable evidence
+
+---
+
+### Supported Dependencies and Environment Configuration
+
+- **GitHub Token**: Set `GITHUB_TOKEN` in your `.env` file or via AWS Secrets Manager as `GITHUB_TOKEN_SECRET_ARN`.
+- **Gemini API Key**: Set `GEMINI_API_KEY` in your `.env` file or via AWS Secrets Manager as `GEMINI_API_KEY_SECRET_ARN`.
+- **Project Repo**: Set `GITHUB_REPO` to `owner/repository` format.
+- **Optional**: `PROJECT_REPOS` for portfolio analysis (comma-separated list).
+- **Optional**: `RISK_HISTORY_FILE` for trajectory comparison (defaults to `.risk_history.json`).
+
+### CLI Commands
+
+- `python -m src.risk_agent.main --repo owner/repository` - Run analysis with Gemini executive summary
+- `python -m src.risk_agent.main --local --repo owner/repository` - Run deterministic mode only
+- `python -m src.risk_agent.main --portfolio` - Analyze all repositories listed in `PROJECT_REPOS`
+- `python -m src.risk_agent.main --webhook --host 127.0.0.1 --port 8080` - Start webhook listener
+
+### Runtime-Generated Files and Git Ignore Behavior
+
+The following files are generated at runtime and covered by `.gitignore`:
+
+- `risk_report.md` - Full Markdown risk report
+- `portfolio_risk_report.md` - Portfolio risk report
+- `.risk_history.json` - Bounded history of previous analyses
+- `.webhook_events.jsonl` - Signed webhook event logs
+- `pytest_output.txt` - Test output files
+
+.gitignore handles these files so they are not tracked in Git, but the tool still creates them at runtime for user convenience.
+
+The system never regenerates the full Markdown report as part of the Gemini fallback - it preserves the already-generated deterministic report.

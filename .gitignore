@@ -15,3 +15,4 @@ agentcore/cdk.out/
 /.venv312/
 /.risk_history.json.backup.*
 portfolio_risk_report.md
+pytest_output.txt
