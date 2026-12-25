@@ -11,6 +11,8 @@ import re
 import sys
 import argparse
 from dotenv import load_dotenv
+from google.genai.types import HttpOptions
+import httpx
 
 from .github_tool import fetch_open_issues, fetch_open_issues_with_limit, enrich_issues
 from .risk_engine import analyze_all, summarize_project_risk
@@ -352,7 +354,10 @@ def run_with_agent(repo: str | None = None):
         return
 
     model = GeminiModel(
-        client_args={"api_key": gemini_api_key},
+        client_args={
+            "api_key": gemini_api_key,
+            "http_options": HttpOptions(timeout=30000),
+        },
         model_id=os.getenv("GEMINI_MODEL_ID", "gemini-3.6-flash"),
         params={"temperature": 0.7, "max_output_tokens": 4096},
     )
@@ -371,6 +376,16 @@ def run_with_agent(repo: str | None = None):
         _safe_print(report_md)
         _safe_print("\n--- Gemini Executive Summary ---\n")
         _safe_print(str(result))
+    except httpx.TimeoutException as e:
+        # Gemini request timed out - preserve deterministic report, report clearly
+        _safe_print("\n--- Gemini Executive Summary ---\n")
+        _safe_print(
+            "Gemini summary unavailable (timeout): the Gemini API request "
+            "did not complete within the configured deadline. "
+            "Using deterministic results below."
+        )
+        _safe_print("\n=== Project Risk Report ===\n")
+        _safe_print(report_md)
     except Exception as e:
         # Gemini failed - preserve deterministic report, clearly state summary unavailable
         exc_type = type(e).__name__
