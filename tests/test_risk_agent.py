@@ -427,6 +427,29 @@ def test_github_get_invalid_retry_after_handled_safely(monkeypatch):
     assert call_count == 2
 
 
+def test_parse_retry_after_http_date_uses_utc_clock(monkeypatch):
+    from datetime import timedelta, timezone
+    from email.utils import format_datetime
+
+    from src.risk_agent import github_tool
+    from src.risk_agent.github_tool import _parse_retry_after
+
+    fixed_now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    def fixed_utc_now(tz):
+        assert tz is timezone.utc
+        return fixed_now
+
+    monkeypatch.setattr(github_tool, "datetime", Mock(now=fixed_utc_now))
+
+    future_header = format_datetime(fixed_now + timedelta(seconds=42), usegmt=True)
+    past_header = format_datetime(fixed_now - timedelta(seconds=42), usegmt=True)
+
+    assert _parse_retry_after(future_header) == 42
+    assert _parse_retry_after(past_header) == 0
+    assert _parse_retry_after("12") == 12
+
+
 def test_github_get_server_wait_above_max_rejected(monkeypatch):
     call_count = 0
 

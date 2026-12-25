@@ -7,7 +7,7 @@ import os
 import time
 from email.utils import parsedate_to_datetime
 import requests
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 
 GITHUB_API = "https://api.github.com"
 
@@ -72,7 +72,10 @@ def _parse_retry_after(value: str | None) -> int | None:
         pass
     try:
         retry_dt = parsedate_to_datetime(value)
-        now_dt = datetime.now()
+        if retry_dt.tzinfo is None:
+            return None
+        retry_dt = retry_dt.astimezone(timezone.utc)
+        now_dt = datetime.now(timezone.utc)
         delta = int((retry_dt - now_dt).total_seconds())
         return max(delta, 0)
     except Exception:
