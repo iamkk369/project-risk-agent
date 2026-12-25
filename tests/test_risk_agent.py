@@ -1499,6 +1499,59 @@ def test_fetch_open_issues_with_limit_unlimited_mode(monkeypatch):
     assert metadata["has_next_page"] is False  # No Link header on last page
 
 
+def test_fetch_open_issues_with_limit_unlimited_counts_excluded_prs(monkeypatch):
+    monkeypatch.delenv("MAX_ISSUES", raising=False)
+    from src.risk_agent.github_tool import fetch_open_issues_with_limit
+
+    first_page = [
+        {
+            "number": 1,
+            "title": "Issue 1",
+            "body": "body",
+            "html_url": "https://github.com/example/repo/issues/1",
+        },
+        {
+            "number": 2,
+            "title": "Pull request 2",
+            "body": "body",
+            "html_url": "https://github.com/example/repo/issues/2",
+            "pull_request": {"url": "https://api.github.com/pulls/2"},
+        },
+    ]
+    second_page = [
+        {
+            "number": 3,
+            "title": "Pull request 3",
+            "body": "body",
+            "html_url": "https://github.com/example/repo/issues/3",
+            "pull_request": {"url": "https://api.github.com/pulls/3"},
+        },
+        {
+            "number": 4,
+            "title": "Issue 4",
+            "body": "body",
+            "html_url": "https://github.com/example/repo/issues/4",
+        },
+    ]
+
+    first_response = api_response(200, first_page)
+    first_response.headers["Link"] = (
+        '<https://api.github.com/repos/example/repo/issues?page=2&per_page=100>; rel="next"'
+    )
+    get = Mock(side_effect=[first_response, api_response(200, second_page)])
+    monkeypatch.setattr("src.risk_agent.github_tool.requests.get", get)
+
+    issues, metadata = fetch_open_issues_with_limit("example/repo", "token")
+
+    assert [issue["number"] for issue in issues] == [1, 4]
+    assert metadata["pr_excluded"] == 2
+    assert metadata["returned_count"] == 2
+    assert metadata["configured_limit"] is None
+    assert metadata["page_number"] == 2
+    assert metadata["partial"] is False
+    assert get.call_count == 2
+
+
 def test_fetch_open_issues_with_limit_positive_limit(monkeypatch):
     """M1.1: Positive limit returns tuple with configured_limit set."""
     monkeypatch.setenv("MAX_ISSUES", "3")
@@ -2999,4 +3052,3 @@ def test_portfolio_report_without_fetch_metadata():
     assert "### org/no-metadata-repo" in report
     assert "- **Posture:** On Track" in report
     assert "- **⚠️ Partial analysis:**" not in report
-
